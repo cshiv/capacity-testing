@@ -27,12 +27,14 @@ This is how it works
 
 ## How to analyze results
 
-1. Metrics will be captured in PMM if configured properly
+Metrics are captured by proper configuration and following metrics can help in identifying issues. Anamolies can be extremely valuable in this scenario.
 
-#### What makes operator metrics satisfactory?
-It’s subjective, anomalies in values can help in identifying errors.Following metrics can help 
 
-Reconcile errors and requeuing 
-Reconcile time
-Work queue Depth
-Database clusters in Initializing and Error state
+1. Reconcile errors and requeuing 
+2. Reconcile time
+3. Work queue Depth
+4. Database clusters in Initializing and Error state
+
+## Things to add for testing
+
+1. Add dataset, as of today there is no data present on the Databases. Explore the easiest option to test on dataset like 100GB,200GB,500GB,1TB without taking too much time to get the DB up and running.
