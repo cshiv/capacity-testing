@@ -192,6 +192,27 @@ class Deployer:
         print(f"✅ Created {created_count} secret(s) total.", flush=True)
         return created_count
 
+    def _set_per_cluster_secret_names(self, resource, name):
+        """Point the CR at secrets named after this cluster.
+
+        The create YAMLs may hard-code a secret name (e.g. PSMDB's
+        spec.secrets.users: cluster1-secrets), which would make every cluster
+        share one secret, so a password rotation would hit all clusters at once.
+        Overriding it to '<name>-secrets' matches what create_secrets() makes.
+        PG is left alone: its operator manages per-cluster user secrets itself.
+        """
+        spec = resource.setdefault('spec', {})
+        if self.cr_type == "PXC":
+            spec['secretsName'] = f"{name}-secrets"
+        elif self.cr_type == "PSMDB":
+            secrets = spec.get('secrets')
+            if not isinstance(secrets, dict):
+                secrets = {}
+                spec['secrets'] = secrets
+            secrets['users'] = f"{name}-secrets"
+            if 'encryptionKey' in secrets:
+                secrets['encryptionKey'] = f"{name}-mongodb-encryption-key"
+
     def create_single_cr(self):
         """Create a single CR resource from a YAML file."""
         try:
@@ -203,12 +224,14 @@ class Deployer:
                 print(f"ERROR: Failed to read YAML file: {yaml_file}", flush=True)
                 return None
             
-            # Note: deployment_id increment may have race conditions in concurrent scenarios, but this is acceptable
-            # as it only affects the deployment count which is not relevant.
-            self.deployment_id += 1
-            current_id = self.deployment_id
+            # create_single_cr runs in parallel threads; the increment must be
+            # atomic or two threads can pick the same ID (-> duplicate name, 409).
+            with self._cr_objects_lock:
+                self.deployment_id += 1
+                current_id = self.deployment_id
             name = self.cr_type.lower() + '-' + str(current_id)
             resource['metadata']['name'] = name
+            self._set_per_cluster_secret_names(resource, name)
             namespace = constants.K8S_NAMESPACE[random.randint(0, len(constants.K8S_NAMESPACE) - 1)]
 
             self.api_instance.create_namespaced_custom_object(
@@ -283,10 +306,15 @@ class Deployer:
             raise e
 
     def _find_succeeded_backup(self, cr_name, namespace):
-        """Find a backup with 'Succeeded' state for the given cluster."""
+        """Find a completed backup for the given cluster.
+
+        The "completed" state differs per operator (PXC/PG: 'Succeeded',
+        PSMDB: 'ready') and comes from API_SPECS[cr_type]['BACKUP_SUCCESS_STATE'].
+        """
         try:
             backup_plural = constants.API_SPECS[self.cr_type]["CR_BACKUP_PLURAL_NAME"]
             backup_cluster_field = constants.API_SPECS[self.cr_type]["CR_BACKUP_CLUSTER_FIELD"]
+            success_state = constants.API_SPECS[self.cr_type].get("BACKUP_SUCCESS_STATE", "Succeeded")
             backups = self.api_instance.list_namespaced_custom_object(
                 namespace=namespace,
                 group=constants.API_SPECS[self.cr_type]["CR_API_GROUP"],
@@ -302,7 +330,7 @@ class Deployer:
                     backup_name = backup.get("metadata", {}).get("name")
                     if backup_name:
                         status = self._get_backup_status(backup_name, namespace)
-                        if status == "Succeeded":
+                        if status == success_state:
                             return backup_name
             return None
         except ApiException as e:

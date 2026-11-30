@@ -27,6 +27,8 @@ API_SPECS = {
         "CR_BACKUP_CLUSTER_FIELD": "pxcCluster",
         # Field name in restore spec that references the cluster
         "CR_RESTORE_CLUSTER_FIELD": "pxcCluster",
+        # status.state value of a completed backup
+        "BACKUP_SUCCESS_STATE": "Succeeded",
         "CR_YAML_FILE": "resources/pxc-create.yaml",
         "CR_BACKUP_YAML_FILE": "resources/pxc-backup.yaml",
         "CR_RESTORE_YAML_FILE": "resources/pxc-restore.yaml",
@@ -57,6 +59,8 @@ API_SPECS = {
         "CR_RESTORE_PLURAL_NAME": "perconaservermongodbrestores",
         "CR_BACKUP_CLUSTER_FIELD": "clusterName",
         "CR_RESTORE_CLUSTER_FIELD": "clusterName",
+        # PSMDB reports a completed backup as "ready", not "Succeeded"
+        "BACKUP_SUCCESS_STATE": "ready",
         "CR_YAML_FILE": "resources/psmdb-create.yaml",
         "CR_BACKUP_YAML_FILE": "resources/psmdb-backup.yaml",
         "CR_RESTORE_YAML_FILE": "resources/psmdb-restore.yaml",
@@ -90,6 +94,7 @@ API_SPECS = {
         "CR_RESTORE_PLURAL_NAME": "perconapgrestores",
         "CR_BACKUP_CLUSTER_FIELD": "pgCluster",
         "CR_RESTORE_CLUSTER_FIELD": "pgCluster",
+        "BACKUP_SUCCESS_STATE": "Succeeded",
         "CR_YAML_FILE": "resources/pg-create.yaml",
         "CR_BACKUP_YAML_FILE": "resources/pg-backup.yaml",
         "CR_RESTORE_YAML_FILE": "resources/pg-restore.yaml",

@@ -19,8 +19,18 @@ def run_tests(api_instance, cr_type):
 
     deployer = k8s.Deployer(api_instance, cr_type)
 
-    deployer.create_all_crs()
+    # Cleanup lives in `finally` so that an unexpected error or Ctrl+C during
+    # creation / the operation loop never leaves clusters, backups or
+    # restores behind.
+    try:
+        deployer.create_all_crs()
+        _run_operations(deployer, cr_type)
+    finally:
+        _cleanup(deployer, cr_type)
 
+
+def _run_operations(deployer, cr_type):
+    """Wait for startup, then run random operations for TEST_DURATION seconds."""
     # Wait for clusters to start up and get ready
     print(
         f"[{cr_type}] Waiting {constants.STARTUP_TIME} seconds for clusters to start up and get ready...",
@@ -49,7 +59,13 @@ def run_tests(api_instance, cr_type):
 
         # Unified operation runner - finds ready cluster once, then randomly selects operation
         while time.time() < end_time:
-            ready_cluster = deployer._find_ready_cluster()
+            try:
+                ready_cluster = deployer._find_ready_cluster()
+            except Exception as e:
+                # A transient API error (429/5xx/timeout) while polling status
+                # must not abort the run; treat it as "none ready" and retry.
+                print(f"[{cr_type}] ERROR: Failed to look up a ready cluster: {e}", flush=True)
+                ready_cluster = None
 
             if ready_cluster is None:
                 # No ready clusters available, wait a random time before retrying
@@ -150,17 +166,25 @@ def run_tests(api_instance, cr_type):
             flush=True,
         )
 
-    # Cleanup: Delete resources in order (restores -> backups -> clusters)
+
+def _cleanup(deployer, cr_type):
+    """Delete resources in order (restores -> backups -> clusters).
+
+    Each step is guarded so a failure in one still lets the others run.
+    """
     print(f"\n[{cr_type}] 🧹 Starting cleanup process...", flush=True)
 
-    print(f"[{cr_type}] Deleting all restores...", flush=True)
-    deployer.delete_all_restores()
-
-    print(f"[{cr_type}] Deleting all backups...", flush=True)
-    deployer.delete_all_backups()
-
-    print(f"[{cr_type}] Deleting all {cr_type} clusters...", flush=True)
-    deployer.delete_all_crs()
+    steps = [
+        ("restores", deployer.delete_all_restores),
+        ("backups", deployer.delete_all_backups),
+        (f"{cr_type} clusters", deployer.delete_all_crs),
+    ]
+    for label, step in steps:
+        print(f"[{cr_type}] Deleting all {label}...", flush=True)
+        try:
+            step()
+        except Exception as e:
+            print(f"[{cr_type}] ERROR: Failed to delete {label}: {e}", flush=True)
 
     print(f"[{cr_type}] ✅ Cleanup completed!", flush=True)
 
