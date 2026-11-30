@@ -168,7 +168,7 @@ def _run_operations(deployer, cr_type):
 
 
 def _cleanup(deployer, cr_type):
-    """Delete resources in order (restores -> backups -> clusters).
+    """Delete resources in order (restores -> backups -> clusters -> secrets).
 
     Each step is guarded so a failure in one still lets the others run.
     """
@@ -178,6 +178,7 @@ def _cleanup(deployer, cr_type):
         ("restores", deployer.delete_all_restores),
         ("backups", deployer.delete_all_backups),
         (f"{cr_type} clusters", deployer.delete_all_crs),
+        ("secrets created by this run", deployer.delete_created_secrets),
     ]
     for label, step in steps:
         print(f"[{cr_type}] Deleting all {label}...", flush=True)
