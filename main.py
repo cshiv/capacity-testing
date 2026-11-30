@@ -1,157 +1,250 @@
+import argparse
+import random
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+from kubernetes import client
+
 import constants
 import k8s
-from kubernetes import client
-from kubernetes.client.rest import ApiException
-import time
-import random
-import argparse
 
 
-def run_tests(api_instance,cr_type):
+def run_tests(api_instance, cr_type):
+    """Run the full capacity-testing flow for a single cr_type (e.g. 'PXC')."""
+    banner = f"=== Capacity testing for: {cr_type} ==="
+    print("\n" + "=" * len(banner), flush=True)
+    print(banner, flush=True)
+    print("=" * len(banner) + "\n", flush=True)
 
-    deployer={}
-    print("Starting the Capacity testing for the following item:", cr_type, flush=True)
-    deployer[cr_type] = k8s.Deployer(api_instance,cr_type)
-    # deployer[cr_type].create_single_cr()
-    deployer[cr_type].create_all_crs()
-    # deployer[cr_type].delete_single_cr("pxc-1","default")
-    
+    deployer = k8s.Deployer(api_instance, cr_type)
+
+    deployer.create_all_crs()
+
     # Wait for clusters to start up and get ready
-    print(f"Waiting {constants.STARTUP_TIME} seconds for clusters to start up and get ready...", flush=True)
+    print(
+        f"[{cr_type}] Waiting {constants.STARTUP_TIME} seconds for clusters to start up and get ready...",
+        flush=True,
+    )
     time.sleep(constants.STARTUP_TIME)
-    
+
     # Run backup, restore, and update operations tests for the specified duration
-    print(f"Starting backup, restore, and update operations tests for {constants.TEST_DURATION} seconds...", flush=True)
+    print(
+        f"[{cr_type}] Starting backup, restore, and update operations tests for {constants.TEST_DURATION} seconds...",
+        flush=True,
+    )
     update_operations = constants.API_SPECS[cr_type].get("UPDATE_OPERATIONS", [])
-    print(f"Configured update operations: {update_operations}", flush=True)
-    start_time = time.time()
-    end_time = start_time + constants.TEST_DURATION
-    
+    print(f"[{cr_type}] Configured update operations: {update_operations}", flush=True)
+
     # Build list of all available operations
     available_operations = ["backup", "restore"]
-    # available_operations = []
     available_operations.extend(update_operations)
-    print(f"Available operations: {available_operations}", flush=True)
-    
-    # Unified operation runner - finds ready cluster once, then randomly selects operation
-    while time.time() < end_time:
-        # Find a ready cluster (single check for all operations)
-        ready_cluster = deployer[cr_type]._find_ready_cluster()
-        
-        if ready_cluster is None:
-            # No ready clusters available, wait a random time before retrying
-            wait_time = random.uniform(constants.RANDOM_INTERVAL_MIN, constants.RANDOM_INTERVAL_MAX)
+    print(f"[{cr_type}] Available operations: {available_operations}", flush=True)
+
+    if not available_operations:
+        print(f"[{cr_type}] No operations configured; skipping operation loop.", flush=True)
+    else:
+        start_time = time.time()
+        end_time = start_time + constants.TEST_DURATION
+
+        # Unified operation runner - finds ready cluster once, then randomly selects operation
+        while time.time() < end_time:
+            ready_cluster = deployer._find_ready_cluster()
+
+            if ready_cluster is None:
+                # No ready clusters available, wait a random time before retrying
+                wait_time = random.uniform(
+                    constants.RANDOM_INTERVAL_MIN, constants.RANDOM_INTERVAL_MAX
+                )
+                remaining_time = end_time - time.time()
+                if remaining_time <= 0:
+                    break
+                wait_time = max(1, int(min(wait_time, remaining_time)))
+                print(
+                    f"[{cr_type}] No ready clusters available. Retrying in {wait_time} seconds...",
+                    flush=True,
+                )
+                time.sleep(wait_time)
+                continue
+
+            # Randomly select which operation to run
+            operation_type = random.choice(available_operations)
+            result = None
+            operation_label = ""
+
+            try:
+                if operation_type == "backup":
+                    operation_label = "Backup"
+                    result = deployer.create_backup(ready_cluster)
+                elif operation_type == "restore":
+                    operation_label = "Restore"
+                    result = deployer.create_restore(ready_cluster)
+                elif operation_type in update_operations:
+                    operation_label = f"Update Operation ({operation_type})"
+                    if hasattr(deployer, operation_type):
+                        operation_method = getattr(deployer, operation_type)
+                        result = operation_method(ready_cluster)
+                    else:
+                        print(
+                            f"[{cr_type}] WARNING: Method '{operation_type}' not found on Deployer for cr_type='{cr_type}'. Skipping.",
+                            flush=True,
+                        )
+                        # Skip remaining handling and just sleep before the next iteration
+                        result = None
+                        operation_type = "__skipped__"
+
+                # Unified result checking for all operations
+                # For backup/restore: None = failure, truthy = success
+                # For update operations: None = success (no exception), False = failure, truthy = success
+                if operation_type in update_operations:
+                    if result is False:
+                        print(
+                            f"[{cr_type}] [{operation_label}] Operation failed for cluster '{ready_cluster.name}'. Will retry...",
+                            flush=True,
+                        )
+                    else:
+                        print(
+                            f"[{cr_type}] [{operation_label}] Successfully executed on cluster '{ready_cluster.name}'",
+                            flush=True,
+                        )
+                elif operation_type in ("backup", "restore"):
+                    if result is None:
+                        if operation_type == "restore":
+                            print(
+                                f"[{cr_type}] [Restore] No succeeded backup found for cluster '{ready_cluster.name}'. Will retry...",
+                                flush=True,
+                            )
+                        else:
+                            print(
+                                f"[{cr_type}] [Backup] Operation failed for cluster '{ready_cluster.name}'. Will retry...",
+                                flush=True,
+                            )
+                    else:
+                        print(
+                            f"[{cr_type}] [{operation_label}] Successfully executed on cluster '{ready_cluster.name}'",
+                            flush=True,
+                        )
+            except Exception as e:
+                print(
+                    f"[{cr_type}] ERROR: [{operation_label}] Error executing on cluster '{ready_cluster.name}': {e}",
+                    flush=True,
+                )
+
+            # Wait random time before next operation
+            wait_time = random.uniform(
+                constants.RANDOM_INTERVAL_MIN, constants.RANDOM_INTERVAL_MAX
+            )
             remaining_time = end_time - time.time()
             if remaining_time <= 0:
                 break
-            wait_time = min(wait_time, remaining_time)
-            wait_time = int(wait_time)
-            print(f"No ready clusters available. Retrying in {wait_time} seconds...", flush=True)
-            time.sleep(wait_time)
-            continue
-        
-        # Randomly select which operation to run
-        operation_type = random.choice(available_operations)
-        result = None
-        operation_label = ""
-        
-        try:
-            if operation_type == "backup":
-                operation_label = "Backup"
-                result = deployer[cr_type].create_backup(ready_cluster)
-            elif operation_type == "restore":
-                operation_label = "Restore"
-                result = deployer[cr_type].create_restore(ready_cluster)
-            elif operation_type in update_operations:
-                operation_label = f"Update Operation ({operation_type})"
-                if hasattr(deployer[cr_type], operation_type):
-                    operation_method = getattr(deployer[cr_type], operation_type)
-                    result = operation_method(ready_cluster)
-                else:
-                    print(f"WARNING: Method '{operation_type}' not found in Deployer class", flush=True)
-                    continue
-            
-            # Unified result checking for all operations
-            # For backup/restore: None = failure, truthy = success
-            # For update operations: None = success (no exception), False = failure, truthy = success
-            if operation_type in update_operations:
-                # Update operations: None or truthy = success, False = failure
-                if result is False:
-                    print(f"[{operation_label}] Operation failed for cluster '{ready_cluster.name}'. Will retry...", flush=True)
-                else:
-                    print(f"[{operation_label}] Successfully executed on cluster '{ready_cluster.name}'", flush=True)
-            else:
-                # Backup/Restore: None = failure, truthy = success
-                if result is None:
-                    if operation_type == "restore":
-                        print(f"[Restore] No succeeded backup found for cluster '{ready_cluster.name}'. Will retry...", flush=True)
-                    else:
-                        print(f"[Backup] Operation failed for cluster '{ready_cluster.name}'. Will retry...", flush=True)
-                else:
-                    print(f"[{operation_label}] Successfully executed on cluster '{ready_cluster.name}'", flush=True)
-        except Exception as e:
-            print(f"ERROR: [{operation_label}] Error executing on cluster '{ready_cluster.name}': {e}", flush=True)
-        
-        # Wait random time before next operation
-        wait_time = random.uniform(constants.RANDOM_INTERVAL_MIN, constants.RANDOM_INTERVAL_MAX)
-        remaining_time = end_time - time.time()
-        if remaining_time <= 0:
-            break
-        wait_time = min(wait_time, remaining_time)
-        wait_time = int(wait_time)
-        if wait_time > 0:
-            print(f"Next operation will be executed in {wait_time} seconds...", flush=True)
-            time.sleep(wait_time)
-    
-    print(f"Tests completed, total duration = {constants.TEST_DURATION} seconds", flush=True)
-    
+            wait_time = int(min(wait_time, remaining_time))
+            if wait_time > 0:
+                print(
+                    f"[{cr_type}] Next operation will be executed in {wait_time} seconds...",
+                    flush=True,
+                )
+                time.sleep(wait_time)
+
+        print(
+            f"[{cr_type}] Tests completed, total duration = {constants.TEST_DURATION} seconds",
+            flush=True,
+        )
+
     # Cleanup: Delete resources in order (restores -> backups -> clusters)
-    print("\n🧹 Starting cleanup process...", flush=True)
-    
-    # 1. Delete all restores
-    print("\nDeleting all restores...", flush=True)
-    deployer[cr_type].delete_all_restores()
-    
-    # 2. Delete all backups
-    print("\nDeleting all backups...", flush=True)
-    deployer[cr_type].delete_all_backups()
-    
-    # 3. Delete all PXC clusters
-    print("\nDeleting all PXC clusters...", flush=True)
-    deployer[cr_type].delete_all_crs()
-    
-    print("\n✅ Cleanup completed!", flush=True)
-    # Run the tests for X minutes
-    # Start Tests for Resource Update
+    print(f"\n[{cr_type}] 🧹 Starting cleanup process...", flush=True)
 
-    # Start Tests for Backup and Restore
+    print(f"[{cr_type}] Deleting all restores...", flush=True)
+    deployer.delete_all_restores()
 
-    # Start Tests for Bulk Deletion
+    print(f"[{cr_type}] Deleting all backups...", flush=True)
+    deployer.delete_all_backups()
 
-def main(): 
-    # Parse command-line arguments
-    parser = argparse.ArgumentParser(description='Capacity testing for Kubernetes resources')
+    print(f"[{cr_type}] Deleting all {cr_type} clusters...", flush=True)
+    deployer.delete_all_crs()
+
+    print(f"[{cr_type}] ✅ Cleanup completed!", flush=True)
+
+
+def _validate_config():
+    """Validate constants before doing any kubernetes work."""
+    if not isinstance(constants.ITEMS_TO_PARSE, (list, tuple)) or not constants.ITEMS_TO_PARSE:
+        print(
+            "ERROR: ITEMS_TO_PARSE must be a non-empty list of operator keys "
+            "(any subset of 'PXC', 'PSMDB', 'PG').",
+            flush=True,
+        )
+        return False
+
+    unknown = [item for item in constants.ITEMS_TO_PARSE if item not in constants.API_SPECS]
+    if unknown:
+        print(
+            f"ERROR: Unknown ITEMS_TO_PARSE entries {unknown}. "
+            f"Allowed keys: {sorted(constants.API_SPECS.keys())}",
+            flush=True,
+        )
+        return False
+
+    if not (0 <= constants.DEVIATION_PERCENTAGE <= 100):
+        print(
+            f"ERROR: DEVIATION_PERCENTAGE must be between 0 and 100. "
+            f"Current value: {constants.DEVIATION_PERCENTAGE}",
+            flush=True,
+        )
+        return False
+
+    if constants.MAX_CR < 0:
+        print(f"ERROR: MAX_CR must be >= 0. Current value: {constants.MAX_CR}", flush=True)
+        return False
+
+    return True
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Capacity testing for Percona Kubernetes operators')
     parser.add_argument('--kubeconfig', type=str, help='Path to kubeconfig file (optional)')
     args = parser.parse_args()
-    
-    print("Starting the Capacity testing for the following items:", constants.ITEMS_TO_PARSE, flush=True)
 
-    # Validate DEVIATION_PERCENTAGE is between 0 and 100
-    if not (0 <= constants.DEVIATION_PERCENTAGE <= 100):
-        print(f"ERROR: DEVIATION_PERCENTAGE must be between 0 and 100. Current value: {constants.DEVIATION_PERCENTAGE}", flush=True)
-        return
+    if not _validate_config():
+        sys.exit(1)
 
-# For testing - > 100GB, 500GB , 1TB
+    print(
+        f"Starting the Capacity testing for the following items: {constants.ITEMS_TO_PARSE} "
+        f"(parallel={constants.RUN_PARALLEL})",
+        flush=True,
+    )
+
+    # For testing - > 100GB, 500GB , 1TB
     try:
         k8s_client = k8s.load_kube_config(kubeconfig_path=args.kubeconfig)
         api_instance = client.CustomObjectsApi(k8s_client)
     except Exception as e:
-        print(f"ERROR: Failed to load kubeconfig/Create API: {e}", flush=True)
-        print(f"ERROR: {e}", flush=True)
+        print(f"ERROR: Failed to load kubeconfig / create API client: {e}", flush=True)
+        sys.exit(1)
 
-    for cr_type in constants.ITEMS_TO_PARSE: 
-        run_tests(api_instance,cr_type)
+    items = list(constants.ITEMS_TO_PARSE)
+
+    if constants.RUN_PARALLEL and len(items) > 1:
+        print(f"🚀 Running tests for {items} in parallel...", flush=True)
+        with ThreadPoolExecutor(max_workers=len(items)) as executor:
+            futures = {
+                executor.submit(run_tests, api_instance, cr_type): cr_type
+                for cr_type in items
+            }
+            for future in as_completed(futures):
+                cr_type = futures[future]
+                try:
+                    future.result()
+                except Exception as e:
+                    print(f"ERROR: Tests for '{cr_type}' raised an exception: {e}", flush=True)
+    else:
+        for cr_type in items:
+            try:
+                run_tests(api_instance, cr_type)
+            except Exception as e:
+                print(f"ERROR: Tests for '{cr_type}' raised an exception: {e}", flush=True)
+                # Continue with the next cr_type so a failure in one operator
+                # doesn't block testing the others.
+
 
 if __name__ == "__main__":
     main()
-    

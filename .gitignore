@@ -1,4 +1,2 @@
 __pycache__
-resources/backup-secrets.yaml
-resources/pxc-create.yaml
-resources/secrets.yaml
+resources/*secret*.yaml

@@ -96,22 +96,44 @@ class Deployer:
             print(f"ERROR: Failed to parse '{yaml_file}': {e}", flush=True)
             return None
 
+    def _should_populate_secret(self):
+        """Decide whether to pre-create a user secret for this cr_type.
+
+        The global ``POPULATE_SECRET`` acts as a master switch. When that is
+        True we still honour the per-cr-type ``POPULATE_SECRET`` flag in
+        ``API_SPECS`` (PG operator manages its own user secrets, so it sets
+        this to False).
+        """
+        if not constants.POPULATE_SECRET:
+            return False
+        return constants.API_SPECS[self.cr_type].get("POPULATE_SECRET", True)
+
     def create_secrets(self):
         """Create secrets for all clusters that will be created.
         Creates secrets with names <cluster-name>-secrets for each cluster.
         Creates secrets in all namespaces since CRs are randomly assigned to namespaces.
-        
+
         Returns:
             int: Number of secrets actually created
         """
-        if not constants.POPULATE_SECRET:
-            print("ℹ️  POPULATE_SECRET is False, skipping secret creation", flush=True)
+        if not self._should_populate_secret():
+            print(
+                f"ℹ️  Skipping secret creation for '{self.cr_type}' (POPULATE_SECRET disabled for this type)",
+                flush=True,
+            )
             return 0
-        
-        print(f"🔐 Creating secrets for {constants.MAX_CR} clusters...", flush=True)
-        
+
+        secrets_file = constants.API_SPECS[self.cr_type].get("SECRETS_FILE")
+        if not secrets_file:
+            print(
+                f"ℹ️  No SECRETS_FILE configured for '{self.cr_type}', skipping secret creation",
+                flush=True,
+            )
+            return 0
+
+        print(f"🔐 Creating secrets for {constants.MAX_CR} '{self.cr_type}' clusters...", flush=True)
+
         # Read the secrets YAML file as template
-        secrets_file = constants.API_SPECS[self.cr_type]["SECRETS_FILE"]
         secret_resource = self.read_yaml_file(secrets_file)
         if secret_resource is None:
             print(f"ERROR: Failed to read secrets YAML file: {secrets_file}", flush=True)
@@ -234,7 +256,7 @@ class Deployer:
     def _get_backup_status(self, backup_name, namespace):
         """Get the status/state of a backup resource."""
         try:
-            backup_plural = "perconaxtradbclusterbackups"
+            backup_plural = constants.API_SPECS[self.cr_type]["CR_BACKUP_PLURAL_NAME"]
             backup_obj = self.api_instance.get_namespaced_custom_object(
                 name=backup_name,
                 namespace=namespace,
@@ -263,22 +285,22 @@ class Deployer:
     def _find_succeeded_backup(self, cr_name, namespace):
         """Find a backup with 'Succeeded' state for the given cluster."""
         try:
-            backup_plural = "perconaxtradbclusterbackups"
+            backup_plural = constants.API_SPECS[self.cr_type]["CR_BACKUP_PLURAL_NAME"]
+            backup_cluster_field = constants.API_SPECS[self.cr_type]["CR_BACKUP_CLUSTER_FIELD"]
             backups = self.api_instance.list_namespaced_custom_object(
                 namespace=namespace,
                 group=constants.API_SPECS[self.cr_type]["CR_API_GROUP"],
                 version=constants.API_SPECS[self.cr_type]["CR_API_VERSION"],
                 plural=backup_plural,
             )
-            
+
             items = backups.get("items", [])
             for backup in items:
-                # Check if backup belongs to this cluster
+                # Check if backup belongs to this cluster (operator-specific field)
                 spec = backup.get("spec", {})
-                if spec.get("pxcCluster") == cr_name:
+                if spec.get(backup_cluster_field) == cr_name:
                     backup_name = backup.get("metadata", {}).get("name")
                     if backup_name:
-                        # Check backup status
                         status = self._get_backup_status(backup_name, namespace)
                         if status == "Succeeded":
                             return backup_name
@@ -312,16 +334,15 @@ class Deployer:
             # Generate unique backup name with timestamp
             timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
             backup_name = f"{cr_name}-backup-{timestamp}"
-            
-            # Replace the name in metadata and pxcCluster in spec
+
+            # Replace the name in metadata and the cluster reference in spec
+            # The cluster reference field name varies by operator (e.g. pxcCluster, clusterName, pgCluster)
+            backup_cluster_field = constants.API_SPECS[self.cr_type]["CR_BACKUP_CLUSTER_FIELD"]
             backup_resource['metadata']['name'] = backup_name
-            if 'spec' in backup_resource and 'pxcCluster' in backup_resource['spec']:
-                backup_resource['spec']['pxcCluster'] = cr_name
-            
+            backup_resource.setdefault('spec', {})[backup_cluster_field] = cr_name
+
             try:
-                # Create the backup using the same API group/version as the main CR
-                # Backup plural name follows Kubernetes convention: perconaxtradbclusterbackups
-                backup_plural = "perconaxtradbclusterbackups"
+                backup_plural = constants.API_SPECS[self.cr_type]["CR_BACKUP_PLURAL_NAME"]
                 self.api_instance.create_namespaced_custom_object(
                     namespace=cr_obj.namespace,
                     group=constants.API_SPECS[self.cr_type]["CR_API_GROUP"],
@@ -367,19 +388,15 @@ class Deployer:
             # Generate unique restore name with timestamp
             timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
             restore_name = f"{cr_name}-restore-{timestamp}"
-            
-            # Replace the name in metadata, pxcCluster and backupName in spec
+
+            # Replace the name in metadata, cluster reference and backupName in spec
+            restore_cluster_field = constants.API_SPECS[self.cr_type]["CR_RESTORE_CLUSTER_FIELD"]
             restore_resource['metadata']['name'] = restore_name
-            if 'spec' in restore_resource:
-                if 'pxcCluster' in restore_resource['spec']:
-                    restore_resource['spec']['pxcCluster'] = cr_name
-                if 'backupName' in restore_resource['spec']:
-                    restore_resource['spec']['backupName'] = backup_name
-            
+            restore_resource.setdefault('spec', {})[restore_cluster_field] = cr_name
+            restore_resource['spec']['backupName'] = backup_name
+
             try:
-                # Create the restore using the same API group/version as the main CR
-                # Restore plural name follows Kubernetes convention: perconaxtradbclusterrestores
-                restore_plural = "perconaxtradbclusterrestores"
+                restore_plural = constants.API_SPECS[self.cr_type]["CR_RESTORE_PLURAL_NAME"]
                 self.api_instance.create_namespaced_custom_object(
                     namespace=cr_obj.namespace,
                     group=constants.API_SPECS[self.cr_type]["CR_API_GROUP"],
@@ -395,9 +412,9 @@ class Deployer:
 
     def delete_all_restores(self):
         """Delete all restore resources in all configured namespaces."""
-        restore_plural = "perconaxtradbclusterrestores"
+        restore_plural = constants.API_SPECS[self.cr_type]["CR_RESTORE_PLURAL_NAME"]
         deleted_count = 0
-        
+
         for namespace in constants.K8S_NAMESPACE:
             try:
                 restores = self.api_instance.list_namespaced_custom_object(
@@ -407,31 +424,34 @@ class Deployer:
                     plural=restore_plural,
                 )
                 items = restores.get("items", [])
-                
-                if items:
-                    print(f"🗑️  Found {len(items)} restore(s) in namespace '{namespace}'", flush=True)
-                    with ThreadPoolExecutor(len(items)) as executor:
-                        futures = []
-                        for restore in items:
-                            restore_name = restore.get("metadata", {}).get("name")
-                            if restore_name:
-                                futures.append(executor.submit(
-                                    self._delete_single_restore, restore_name, namespace
-                                ))
-                        for future in as_completed(futures):
-                            if future.result():
-                                deleted_count += 1
+
+                if not items:
+                    continue
+
+                print(f"🗑️  Found {len(items)} restore(s) in namespace '{namespace}'", flush=True)
+                # Guard ThreadPoolExecutor against zero workers (already protected by `if not items`)
+                with ThreadPoolExecutor(max_workers=max(1, len(items))) as executor:
+                    futures = []
+                    for restore in items:
+                        restore_name = restore.get("metadata", {}).get("name")
+                        if restore_name:
+                            futures.append(executor.submit(
+                                self._delete_single_restore, restore_name, namespace
+                            ))
+                    for future in as_completed(futures):
+                        if future.result():
+                            deleted_count += 1
             except ApiException as e:
                 if e.status != 404:
                     print(f"❌ Failed to list restores in namespace '{namespace}': {e.reason}", flush=True)
-        
-        print(f"✅ Deleted {deleted_count} restore(s) total", flush=True)
+
+        print(f"✅ Deleted {deleted_count} restore(s) total for '{self.cr_type}'", flush=True)
         return deleted_count
 
     def _delete_single_restore(self, restore_name, namespace):
         """Delete a single restore resource."""
         try:
-            restore_plural = "perconaxtradbclusterrestores"
+            restore_plural = constants.API_SPECS[self.cr_type]["CR_RESTORE_PLURAL_NAME"]
             self.api_instance.delete_namespaced_custom_object(
                 name=restore_name,
                 namespace=namespace,
@@ -451,9 +471,9 @@ class Deployer:
 
     def delete_all_backups(self):
         """Delete all backup resources in all configured namespaces."""
-        backup_plural = "perconaxtradbclusterbackups"
+        backup_plural = constants.API_SPECS[self.cr_type]["CR_BACKUP_PLURAL_NAME"]
         deleted_count = 0
-        
+
         for namespace in constants.K8S_NAMESPACE:
             try:
                 backups = self.api_instance.list_namespaced_custom_object(
@@ -463,31 +483,33 @@ class Deployer:
                     plural=backup_plural,
                 )
                 items = backups.get("items", [])
-                
-                if items:
-                    print(f"🗑️  Found {len(items)} backup(s) in namespace '{namespace}'", flush=True)
-                    with ThreadPoolExecutor(len(items)) as executor:
-                        futures = []
-                        for backup in items:
-                            backup_name = backup.get("metadata", {}).get("name")
-                            if backup_name:
-                                futures.append(executor.submit(
-                                    self._delete_single_backup, backup_name, namespace
-                                ))
-                        for future in as_completed(futures):
-                            if future.result():
-                                deleted_count += 1
+
+                if not items:
+                    continue
+
+                print(f"🗑️  Found {len(items)} backup(s) in namespace '{namespace}'", flush=True)
+                with ThreadPoolExecutor(max_workers=max(1, len(items))) as executor:
+                    futures = []
+                    for backup in items:
+                        backup_name = backup.get("metadata", {}).get("name")
+                        if backup_name:
+                            futures.append(executor.submit(
+                                self._delete_single_backup, backup_name, namespace
+                            ))
+                    for future in as_completed(futures):
+                        if future.result():
+                            deleted_count += 1
             except ApiException as e:
                 if e.status != 404:
                     print(f"❌ Failed to list backups in namespace '{namespace}': {e.reason}", flush=True)
-        
-        print(f"✅ Deleted {deleted_count} backup(s) total", flush=True)
+
+        print(f"✅ Deleted {deleted_count} backup(s) total for '{self.cr_type}'", flush=True)
         return deleted_count
 
     def _delete_single_backup(self, backup_name, namespace):
         """Delete a single backup resource."""
         try:
-            backup_plural = "perconaxtradbclusterbackups"
+            backup_plural = constants.API_SPECS[self.cr_type]["CR_BACKUP_PLURAL_NAME"]
             self.api_instance.delete_namespaced_custom_object(
                 name=backup_name,
                 namespace=namespace,
@@ -510,37 +532,57 @@ class Deployer:
         Creates MAX_CR clusters to reach the target cluster count.
         Uses parallel threads for fast creation.
         If POPULATE_SECRET is True, creates secrets first and waits for completion.
-        
+
         Returns:
             int: Number of CRs actually created
         """
-        # Create secrets first if POPULATE_SECRET is enabled
-        if constants.POPULATE_SECRET:
-            print("🔐 Creating secrets before creating CRs...", flush=True)
+        # Create secrets first if POPULATE_SECRET is enabled for this cr_type
+        if self._should_populate_secret():
+            print(f"🔐 Creating secrets before creating '{self.cr_type}' CRs...", flush=True)
             self.create_secrets()
             print("✅ Secret creation completed, waiting 30 seconds before proceeding with CR creation...", flush=True)
             time.sleep(30)
             print("✅ Wait completed, proceeding with CR creation...", flush=True)
+        else:
+            print(
+                f"ℹ️  Skipping secret creation step for '{self.cr_type}' (operator manages its own user secrets).",
+                flush=True,
+            )
+
+        if constants.MAX_CR <= 0:
+            print(f"⚠️  MAX_CR is {constants.MAX_CR}, nothing to create.", flush=True)
+            return 0
 
         created_count = 0
-        
-        # Use ThreadPoolExecutor to create clusters in parallel
-        with ThreadPoolExecutor(constants.MAX_CR) as executor:
-            # Each thread will read the YAML file independently in create_single_cr
-            futures = [executor.submit(self.create_single_cr) for i in range(constants.MAX_CR)]
+
+        with ThreadPoolExecutor(max_workers=max(1, constants.MAX_CR)) as executor:
+            # Each thread reads the YAML file independently in create_single_cr
+            futures = [executor.submit(self.create_single_cr) for _ in range(constants.MAX_CR)]
             for future in as_completed(futures):
                 result = future.result()
                 if result is not None:
                     created_count += 1
-        
-        print(f"✅ Created {created_count} cluster(s) out of {constants.MAX_CR} requested.", flush=True)
+
+        print(f"✅ Created {created_count} cluster(s) out of {constants.MAX_CR} requested for '{self.cr_type}'.", flush=True)
         return created_count
 
     def delete_all_crs(self):
-        """ Delete all the resources created"""
-        count=len(self.cr_objects)
-        with ThreadPoolExecutor(count) as executor:
-            futures = [executor.submit(self.delete_single_cr,item.name,item.namespace) for item in self.cr_objects]
+        """Delete all the resources created."""
+        # Snapshot the list under the lock so concurrent modifications by
+        # delete_single_cr (-> _remove_from_cr_objects) can't corrupt iteration.
+        with self._cr_objects_lock:
+            snapshot = list(self.cr_objects)
+
+        count = len(snapshot)
+        if count == 0:
+            print(f"ℹ️  No '{self.cr_type}' clusters to delete.", flush=True)
+            return
+
+        with ThreadPoolExecutor(max_workers=max(1, count)) as executor:
+            futures = [
+                executor.submit(self.delete_single_cr, item.name, item.namespace)
+                for item in snapshot
+            ]
             for future in as_completed(futures):
                 _ = future.result()
 
@@ -608,10 +650,15 @@ class Deployer:
         
         deleted_count = 0
         deleted_crs = set()  # Track which CRs we've already deleted to avoid duplicates. Deletion of cluster takes time, so we need to avoid deleting the same cluster multiple times.
-        
-        # Iterate through cr_objects, checking on the fly without building a separate list
+
+        # Snapshot the list under the lock - delete_single_cr mutates self.cr_objects
+        # via _remove_from_cr_objects, so iterating directly would be unsafe.
+        with self._cr_objects_lock:
+            cr_snapshot = list(self.cr_objects)
+
+        # Iterate through the snapshot.
         # Stop when we've deleted random_delete_count clusters or processed all available clusters
-        for cluster_obj in self.cr_objects:
+        for cluster_obj in cr_snapshot:
             # Stop if we've deleted enough clusters
             if deleted_count >= random_delete_count:
                 break
@@ -695,12 +742,16 @@ class Deployer:
         # Generate random count between 0 and actual_create_count (inclusive)
         random_create_count = random.randint(0, actual_create_count)
         print(f"📊 Trying to create {random_create_count} clusters)", flush=True)
-        
+
+        if random_create_count <= 0:
+            print(f"ℹ️  No clusters to create this round (random_create_count=0).", flush=True)
+            return 0
+
         created_count = 0
-        
-        with ThreadPoolExecutor(random_create_count) as executor:
+
+        with ThreadPoolExecutor(max_workers=max(1, random_create_count)) as executor:
             # Each thread will read the YAML file independently in create_single_cr
-            futures = [executor.submit(self.create_single_cr) for i in range(random_create_count)]
+            futures = [executor.submit(self.create_single_cr) for _ in range(random_create_count)]
             for future in as_completed(futures):
                 result = future.result()
                 if result is not None:
@@ -748,11 +799,14 @@ class Deployer:
 
     def pxc_flip_replicas(self, cr_obj=None): # Replicas 3 -> 5 and then back to 3
         """Toggle replicas between 3 and 5 for a PXC cluster.
-        If cr_obj is provided, uses that cluster; otherwise finds a random ready cluster."""
+        If cr_obj is provided, uses that cluster; otherwise finds a random ready cluster (if SAFE_MODE) or any cluster (if not SAFE_MODE)."""
         print(f"Changing the replicas of PXC cluster: 5->3 or 3->5", flush=True)
-        # If no cluster provided, find a ready one (without lock to allow parallel scanning)
+        # If no cluster provided, find one based on SAFE_MODE
         if cr_obj is None:
-            cr_obj = self._find_ready_cluster()
+            if constants.SAFE_MODE:
+                cr_obj = self._find_ready_cluster()
+            else:
+                cr_obj = self.get_random_cr()
             if cr_obj is None:
                 return False
         
@@ -811,11 +865,14 @@ class Deployer:
 
     def pxc_flip_max_connections(self, cr_obj=None): #  max_connections -> 100 and 200 backforth via cr.yaml
         """Toggle max_connections between 100 and 200 for a PXC cluster.
-        If cr_obj is provided, uses that cluster; otherwise finds a random ready cluster."""
+        If cr_obj is provided, uses that cluster; otherwise finds a random ready cluster (if SAFE_MODE) or any cluster (if not SAFE_MODE)."""
         print(f"Changing the max_connections of PXC cluster: 100->200 or 200->100", flush=True)
-        # If no cluster provided, find a ready one (without lock to allow parallel scanning)
+        # If no cluster provided, find one based on SAFE_MODE
         if cr_obj is None:
-            cr_obj = self._find_ready_cluster()
+            if constants.SAFE_MODE:
+                cr_obj = self._find_ready_cluster()
+            else:
+                cr_obj = self.get_random_cr()
             if cr_obj is None:
                 return False
         
@@ -937,11 +994,14 @@ class Deployer:
 
     def pxc_change_password(self, cr_obj=None): # Change DB password via secrets of custom resource
         """Change passwords for root, operator, and xtrabackup keys in Kubernetes secret.
-        If cr_obj is provided, uses that cluster; otherwise finds a random ready cluster."""
+        If cr_obj is provided, uses that cluster; otherwise finds a random ready cluster (if SAFE_MODE) or any cluster (if not SAFE_MODE)."""
         print(f"Changing the passwords of PXC cluster: root, operator, xtrabackup", flush=True)
-        # If no cluster provided, find a ready one (without lock to allow parallel scanning)
+        # If no cluster provided, find one based on SAFE_MODE
         if cr_obj is None:
-            cr_obj = self._find_ready_cluster()
+            if constants.SAFE_MODE:
+                cr_obj = self._find_ready_cluster()
+            else:
+                cr_obj = self.get_random_cr()
             if cr_obj is None:
                 return False
         
@@ -980,12 +1040,15 @@ class Deployer:
                         return False
                     raise
                 
-                # Generate random 10-character alphanumeric passwords
-                password_keys = ["root", "operator", "xtrabackup"]
+                # Generate random 10-character alphanumeric passwords for the
+                # configured password keys for this operator type.
+                password_keys = constants.API_SPECS[self.cr_type].get("PASSWORD_KEYS", [])
+                if not password_keys:
+                    print(f"WARNING: No PASSWORD_KEYS configured for '{self.cr_type}', skipping password change", flush=True)
+                    return False
                 updated_passwords = {}
-                
+
                 for key in password_keys:
-                    # Generate random 10-character alphanumeric password
                     new_password = ''.join(random.choices(string.ascii_letters + string.digits, k=10))
                     updated_passwords[key] = new_password
                 
@@ -1001,7 +1064,7 @@ class Deployer:
                     body=patch_body
                 )
                 
-                print(f"✅ Updated passwords in secret '{secret_name}' for cluster '{cr_obj.name}' (root, operator, xtrabackup)", flush=True)
+                print(f"✅ Updated passwords in secret '{secret_name}' for cluster '{cr_obj.name}' (keys={password_keys})", flush=True)
                 return True
                 
             except ApiException as e:
@@ -1009,6 +1072,406 @@ class Deployer:
                 return False
             except Exception as e:
                 print(f"ERROR: Unexpected error updating passwords for cluster '{cr_obj.name}': {e}", flush=True)
+                return False
+
+    # Changing grace period triggers a rolling restart, which calls a blocking operation
+    def pxc_change_grace_period(self, cr_obj=None):
+        """Change grace period by +1 or -1 seconds randomly (PXC-specific).
+        Updates spec.pxc.gracePeriod.
+        If cr_obj is provided, uses that cluster; otherwise finds a random ready cluster (if SAFE_MODE) or any cluster (if not SAFE_MODE)."""
+        print(f"Changing the grace period of PXC cluster by ±1 second randomly", flush=True)
+        # If no cluster provided, find one based on SAFE_MODE
+        if cr_obj is None:
+            if constants.SAFE_MODE:
+                cr_obj = self._find_ready_cluster()
+            else:
+                cr_obj = self.get_random_cr()
+            if cr_obj is None:
+                return False
+        
+        cluster_id = (cr_obj.name, cr_obj.namespace)
+        # Acquire per-cluster lock to prevent concurrent operations on this specific cluster
+        cluster_lock = self._get_cluster_lock(cluster_id)
+        with cluster_lock:
+            try:
+                # Get current cluster spec
+                current_obj = self.api_instance.get_namespaced_custom_object(
+                    name=cr_obj.name,
+                    namespace=cr_obj.namespace,
+                    group=constants.API_SPECS[self.cr_type]["CR_API_GROUP"],
+                    version=constants.API_SPECS[self.cr_type]["CR_API_VERSION"],
+                    plural=constants.API_SPECS[self.cr_type]["CR_PLURAL_NAME"],
+                )
+                
+                # Get current grace period from spec.pxc.gracePeriod
+                pxc_spec = current_obj.get("spec", {}).get("pxc", {})
+                current_grace_period = pxc_spec.get("gracePeriod")
+                
+                if current_grace_period is None:
+                    print(f"ERROR: Cannot find spec.pxc.gracePeriod for cluster '{cr_obj.name}'", flush=True)
+                    return False
+                
+                # Ensure it's an integer
+                try:
+                    current_grace_period = int(current_grace_period)
+                except (ValueError, TypeError):
+                    print(f"ERROR: Invalid grace period value '{current_grace_period}' for cluster '{cr_obj.name}'", flush=True)
+                    return False
+                
+                # Randomly choose +1 or -1
+                change_amount = random.choice([1, -1])
+                new_grace_period = current_grace_period + change_amount
+                
+                # Ensure grace period doesn't go negative (minimum 0)
+                if new_grace_period < 0:
+                    new_grace_period = 0
+                    print(f"⚠️  Grace period would be negative, setting to 0 instead", flush=True)
+                
+                # Update the grace period
+                current_obj["spec"]["pxc"]["gracePeriod"] = new_grace_period
+                
+                # Patch the cluster with updated spec
+                self.api_instance.patch_namespaced_custom_object(
+                    name=cr_obj.name,
+                    namespace=cr_obj.namespace,
+                    group=constants.API_SPECS[self.cr_type]["CR_API_GROUP"],
+                    version=constants.API_SPECS[self.cr_type]["CR_API_VERSION"],
+                    plural=constants.API_SPECS[self.cr_type]["CR_PLURAL_NAME"],
+                    body=current_obj,
+                )
+                
+                change_direction = f"+{change_amount}" if change_amount > 0 else str(change_amount)
+                print(f"✅ Updated cluster '{cr_obj.name}' grace period from {current_grace_period} to {new_grace_period} ({change_direction} second)", flush=True)
+                return True
+                
+            except ApiException as e:
+                print(f"ERROR: Failed to update grace period for cluster '{cr_obj.name}': {e.reason}", flush=True)
+                return False
+            except Exception as e:
+                print(f"ERROR: Unexpected error updating grace period for cluster '{cr_obj.name}': {e}", flush=True)
+                return False
+
+    # ------------------------------------------------------------------
+    # Helper: pick a cluster for an update operation, honouring SAFE_MODE
+    # ------------------------------------------------------------------
+    def _pick_cluster_for_update(self, cr_obj):
+        """Return a cluster object to operate on, or None if none available."""
+        if cr_obj is not None:
+            return cr_obj
+        if constants.SAFE_MODE:
+            return self._find_ready_cluster()
+        return self.get_random_cr()
+
+    # ==================================================================
+    # Percona Server for MongoDB (PSMDB) update operations
+    # ==================================================================
+    def psmdb_flip_replicas(self, cr_obj=None):
+        """Toggle replica set size between 3 and 5 for a PSMDB cluster.
+
+        Updates spec.replsets[*].size for every replset in the cluster.
+        If cr_obj is provided, uses that cluster; otherwise picks one based on SAFE_MODE.
+        """
+        print("Changing the replicas of PSMDB cluster: 5->3 or 3->5", flush=True)
+        cr_obj = self._pick_cluster_for_update(cr_obj)
+        if cr_obj is None:
+            return False
+
+        cluster_id = (cr_obj.name, cr_obj.namespace)
+        cluster_lock = self._get_cluster_lock(cluster_id)
+        with cluster_lock:
+            try:
+                current_obj = self.api_instance.get_namespaced_custom_object(
+                    name=cr_obj.name,
+                    namespace=cr_obj.namespace,
+                    group=constants.API_SPECS[self.cr_type]["CR_API_GROUP"],
+                    version=constants.API_SPECS[self.cr_type]["CR_API_VERSION"],
+                    plural=constants.API_SPECS[self.cr_type]["CR_PLURAL_NAME"],
+                )
+
+                replsets = current_obj.get("spec", {}).get("replsets")
+                if not isinstance(replsets, list) or not replsets:
+                    print(f"ERROR: spec.replsets missing/empty for cluster '{cr_obj.name}'", flush=True)
+                    return False
+
+                changed = False
+                for rs in replsets:
+                    current_size = rs.get("size")
+                    if current_size == 3:
+                        rs["size"] = 5
+                        changed = True
+                    elif current_size == 5:
+                        rs["size"] = 3
+                        changed = True
+                    else:
+                        print(
+                            f"WARNING: Replset '{rs.get('name', '?')}' on '{cr_obj.name}' has size={current_size}, expected 3 or 5. Skipping this replset.",
+                            flush=True,
+                        )
+
+                if not changed:
+                    print(f"ℹ️  No replset on cluster '{cr_obj.name}' had size 3 or 5; nothing to flip.", flush=True)
+                    return False
+
+                self.api_instance.patch_namespaced_custom_object(
+                    name=cr_obj.name,
+                    namespace=cr_obj.namespace,
+                    group=constants.API_SPECS[self.cr_type]["CR_API_GROUP"],
+                    version=constants.API_SPECS[self.cr_type]["CR_API_VERSION"],
+                    plural=constants.API_SPECS[self.cr_type]["CR_PLURAL_NAME"],
+                    body=current_obj,
+                )
+
+                print(f"✅ Flipped replicas for PSMDB cluster '{cr_obj.name}'", flush=True)
+                return True
+
+            except ApiException as e:
+                print(f"ERROR: Failed to update replicas for cluster '{cr_obj.name}': {e.reason}", flush=True)
+                return False
+            except Exception as e:
+                print(f"ERROR: Unexpected error updating replicas for cluster '{cr_obj.name}': {e}", flush=True)
+                return False
+
+    def psmdb_change_password(self, cr_obj=None):
+        """Rotate passwords in the PSMDB users secret for a cluster.
+
+        Looks up `spec.secrets.users` (defaults to `<cluster>-secrets`) and rotates
+        every key listed in API_SPECS[cr_type]['PASSWORD_KEYS'].
+        """
+        print("Changing PSMDB passwords (admin/backup/user/cluster-admin/monitor)", flush=True)
+        cr_obj = self._pick_cluster_for_update(cr_obj)
+        if cr_obj is None:
+            return False
+
+        cluster_id = (cr_obj.name, cr_obj.namespace)
+        cluster_lock = self._get_cluster_lock(cluster_id)
+        with cluster_lock:
+            try:
+                current_obj = self.api_instance.get_namespaced_custom_object(
+                    name=cr_obj.name,
+                    namespace=cr_obj.namespace,
+                    group=constants.API_SPECS[self.cr_type]["CR_API_GROUP"],
+                    version=constants.API_SPECS[self.cr_type]["CR_API_VERSION"],
+                    plural=constants.API_SPECS[self.cr_type]["CR_PLURAL_NAME"],
+                )
+
+                # PSMDB stores the users secret name under spec.secrets.users
+                secrets_spec = current_obj.get("spec", {}).get("secrets", {}) or {}
+                secret_name = secrets_spec.get("users") or f"{cr_obj.name}-secrets"
+
+                core_v1_api = client.CoreV1Api()
+                try:
+                    core_v1_api.read_namespaced_secret(
+                        name=secret_name,
+                        namespace=cr_obj.namespace,
+                    )
+                except ApiException as e:
+                    if e.status == 404:
+                        print(f"ERROR: Secret '{secret_name}' not found in namespace '{cr_obj.namespace}'", flush=True)
+                        return False
+                    raise
+
+                password_keys = constants.API_SPECS[self.cr_type].get("PASSWORD_KEYS", [])
+                if not password_keys:
+                    print(f"WARNING: No PASSWORD_KEYS configured for '{self.cr_type}', skipping password change", flush=True)
+                    return False
+
+                updated_passwords = {
+                    key: ''.join(random.choices(string.ascii_letters + string.digits, k=10))
+                    for key in password_keys
+                }
+
+                core_v1_api.patch_namespaced_secret(
+                    name=secret_name,
+                    namespace=cr_obj.namespace,
+                    body=V1Secret(string_data=updated_passwords),
+                )
+
+                print(
+                    f"✅ Updated passwords in secret '{secret_name}' for PSMDB cluster '{cr_obj.name}' (keys={password_keys})",
+                    flush=True,
+                )
+                return True
+
+            except ApiException as e:
+                print(f"ERROR: Failed to update passwords for cluster '{cr_obj.name}': {e.reason}", flush=True)
+                return False
+            except Exception as e:
+                print(f"ERROR: Unexpected error updating passwords for cluster '{cr_obj.name}': {e}", flush=True)
+                return False
+
+    # ==================================================================
+    # Percona PostgreSQL (PG) update operations
+    # ==================================================================
+    def pg_flip_replicas(self, cr_obj=None):
+        """Toggle replicas between 3 and 5 for a Percona PG cluster.
+
+        Updates spec.instances[*].replicas for every instance set.
+        """
+        print("Changing the replicas of PG cluster: 5->3 or 3->5", flush=True)
+        cr_obj = self._pick_cluster_for_update(cr_obj)
+        if cr_obj is None:
+            return False
+
+        cluster_id = (cr_obj.name, cr_obj.namespace)
+        cluster_lock = self._get_cluster_lock(cluster_id)
+        with cluster_lock:
+            try:
+                current_obj = self.api_instance.get_namespaced_custom_object(
+                    name=cr_obj.name,
+                    namespace=cr_obj.namespace,
+                    group=constants.API_SPECS[self.cr_type]["CR_API_GROUP"],
+                    version=constants.API_SPECS[self.cr_type]["CR_API_VERSION"],
+                    plural=constants.API_SPECS[self.cr_type]["CR_PLURAL_NAME"],
+                )
+
+                instances = current_obj.get("spec", {}).get("instances")
+                if not isinstance(instances, list) or not instances:
+                    print(f"ERROR: spec.instances missing/empty for cluster '{cr_obj.name}'", flush=True)
+                    return False
+
+                changed = False
+                for inst in instances:
+                    current_replicas = inst.get("replicas")
+                    if current_replicas == 3:
+                        inst["replicas"] = 5
+                        changed = True
+                    elif current_replicas == 5:
+                        inst["replicas"] = 3
+                        changed = True
+                    else:
+                        print(
+                            f"WARNING: Instance '{inst.get('name', '?')}' on '{cr_obj.name}' has replicas={current_replicas}, expected 3 or 5. Skipping this instance.",
+                            flush=True,
+                        )
+
+                if not changed:
+                    print(f"ℹ️  No instance on cluster '{cr_obj.name}' had replicas 3 or 5; nothing to flip.", flush=True)
+                    return False
+
+                self.api_instance.patch_namespaced_custom_object(
+                    name=cr_obj.name,
+                    namespace=cr_obj.namespace,
+                    group=constants.API_SPECS[self.cr_type]["CR_API_GROUP"],
+                    version=constants.API_SPECS[self.cr_type]["CR_API_VERSION"],
+                    plural=constants.API_SPECS[self.cr_type]["CR_PLURAL_NAME"],
+                    body=current_obj,
+                )
+
+                print(f"✅ Flipped replicas for PG cluster '{cr_obj.name}'", flush=True)
+                return True
+
+            except ApiException as e:
+                print(f"ERROR: Failed to update replicas for cluster '{cr_obj.name}': {e.reason}", flush=True)
+                return False
+            except Exception as e:
+                print(f"ERROR: Unexpected error updating replicas for cluster '{cr_obj.name}': {e}", flush=True)
+                return False
+
+    def pg_change_password(self, cr_obj=None):
+        """Rotate a PG user's password in the operator-managed user secret.
+
+        Per the Percona Operator for PostgreSQL docs, the operator creates a
+        secret named ``<clusterName>-pguser-<userName>`` for every user:
+
+          * If ``spec.users`` is unset, the operator creates one default user
+            whose name matches the cluster name, so the secret is
+            ``<clusterName>-pguser-<clusterName>``.
+          * If ``spec.users`` is set, every entry gets a secret named
+            ``<clusterName>-pguser-<entry.name>`` unless ``spec.users[].secretName``
+            overrides it.
+
+        We rotate the first user we find. Rotation is done by patching the
+        secret with a new ``password`` and an empty ``verifier``; the
+        operator regenerates the SCRAM-SHA-256 verifier and applies the new
+        password to PostgreSQL on its next reconcile.
+        """
+        print("Changing the password of a PG cluster user", flush=True)
+        cr_obj = self._pick_cluster_for_update(cr_obj)
+        if cr_obj is None:
+            return False
+
+        cluster_id = (cr_obj.name, cr_obj.namespace)
+        cluster_lock = self._get_cluster_lock(cluster_id)
+        with cluster_lock:
+            try:
+                current_obj = self.api_instance.get_namespaced_custom_object(
+                    name=cr_obj.name,
+                    namespace=cr_obj.namespace,
+                    group=constants.API_SPECS[self.cr_type]["CR_API_GROUP"],
+                    version=constants.API_SPECS[self.cr_type]["CR_API_VERSION"],
+                    plural=constants.API_SPECS[self.cr_type]["CR_PLURAL_NAME"],
+                )
+
+                # Decide which user to rotate and which secret holds it.
+                users = current_obj.get("spec", {}).get("users") or []
+                if users:
+                    first_user = users[0] or {}
+                    user_name = first_user.get("name")
+                    if not user_name:
+                        print(
+                            f"ERROR: spec.users[0] on '{cr_obj.name}' has no 'name' field",
+                            flush=True,
+                        )
+                        return False
+                    secret_name = (
+                        first_user.get("secretName")
+                        or f"{cr_obj.name}-pguser-{user_name}"
+                    )
+                else:
+                    # Default flow: operator creates a user matching the cluster name.
+                    user_name = cr_obj.name
+                    secret_name = f"{cr_obj.name}-pguser-{user_name}"
+
+                core_v1_api = client.CoreV1Api()
+                try:
+                    core_v1_api.read_namespaced_secret(
+                        name=secret_name,
+                        namespace=cr_obj.namespace,
+                    )
+                except ApiException as e:
+                    if e.status == 404:
+                        print(
+                            f"ERROR: PG user secret '{secret_name}' not found in namespace "
+                            f"'{cr_obj.namespace}'. The operator may not have created it yet.",
+                            flush=True,
+                        )
+                        return False
+                    raise
+
+                new_password = ''.join(
+                    random.choices(string.ascii_letters + string.digits, k=10)
+                )
+                # Set the new password and clear the verifier - the operator
+                # will regenerate the SCRAM-SHA-256 verifier on its next
+                # reconcile and apply the password to PostgreSQL.
+                patch_body = V1Secret(
+                    string_data={"password": new_password, "verifier": ""}
+                )
+
+                core_v1_api.patch_namespaced_secret(
+                    name=secret_name,
+                    namespace=cr_obj.namespace,
+                    body=patch_body,
+                )
+
+                print(
+                    f"✅ Rotated password for PG user '{user_name}' "
+                    f"(secret '{secret_name}') on cluster '{cr_obj.name}'",
+                    flush=True,
+                )
+                return True
+
+            except ApiException as e:
+                print(
+                    f"ERROR: Failed to update password for cluster '{cr_obj.name}': {e.reason}",
+                    flush=True,
+                )
+                return False
+            except Exception as e:
+                print(
+                    f"ERROR: Unexpected error updating password for cluster '{cr_obj.name}': {e}",
+                    flush=True,
+                )
                 return False
 
     def get_state_summary(self):
@@ -1050,10 +1513,10 @@ class Deployer:
                 for item in items:
                     name = item["metadata"]["name"]
                     cr_obj = CustomResource(name, namespace, self.api_instance, self.cr_type)
-                    
+
                     with self._cr_objects_lock:
                         self.cr_objects.append(cr_obj)
-                print(f"[INFO] Added {len(items)} '{self.cr_type} for '{ns}'.", flush=True)
+                print(f"[INFO] Added {len(items)} '{self.cr_type}' for '{namespace}'.", flush=True)
             except ApiException as e:
                 if e.status == 404:
                     print(f"[WARN] Namespace '{namespace}' not found or no access.", flush=True)

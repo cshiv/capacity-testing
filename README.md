@@ -1,40 +1,96 @@
-## Capacity testing of PXC Operator( Will be extended later)
+## Capacity testing of Percona Kubernetes Operators
 
-Intention of this exercise is to check how well the operator copes up with increased number of PXC clusters.
-This is how it works
+This program drives capacity / load testing for the Percona Kubernetes operators.
+It supports any combination of:
 
-1. Create PXC clusters (configurable)
-2. Tests are performed at random intervals( min and max intervals are configurable) and tests are run for duration configured.
-3. Following tests are run for the PXC clusters
-    - Backup of the cluster(only when cluster is in ready state)
-    - Restore of the cluster(only when cluster is in ready state and has a backup which is in succeeded state)
-    - Flip replicas of PXC between 3 and 5
-    - Flip max_connections of mysql between 100 and 200
-    - Change the password of users root,operator,xtrabackup
-    - Bulk delete of PXC clusters, ensuring that total clusters don't go below threshold (configurable)
-    - Buld create of PXC clusters, ensuring that total clusters don't go above the max capping(configurable)
+- **PXC**   – Percona XtraDB Cluster
+- **PSMDB** – Percona Server for MongoDB
+- **PG**    – Percona PostgreSQL Operator (v2)
 
-    Whole intention of this exercise is to trigger operator reconciliation cycles and observe the behaviour.
-4. Once all the test duration is completed, all the objects like backup,restore,pxc clusters are cleaned up.
+You pick which operators to exercise via the `ITEMS_TO_PARSE` list in `constants.py`.
 
+How it works for each selected operator:
+
+1. Create the configured number of clusters (`MAX_CR`).
+2. After `STARTUP_TIME` seconds, run randomly-selected operations at random
+   intervals (configurable via `RANDOM_INTERVAL_MIN` / `RANDOM_INTERVAL_MAX`)
+   for `TEST_DURATION` seconds.
+3. Operations include:
+   - `backup`  – create a backup (only when cluster is in ready state)
+   - `restore` – create a restore (only when a Succeeded backup exists)
+   - Operator-specific updates listed in `API_SPECS[<type>]["UPDATE_OPERATIONS"]`
+   - `create_multiple_cr` / `delete_multiple_cr` – bulk shape changes that
+     keep the cluster count between `MAX_CR * (1 - DEVIATION_PERCENTAGE/100)`
+     and `MAX_CR`.
+4. After `TEST_DURATION`, all restores, backups and clusters created by the run
+   are cleaned up.
+
+The whole point is to trigger lots of reconcile cycles in the operator and
+observe behaviour under load.
+
+### Per-operator update operations
+
+| Operator | Update operations |
+|----------|------------------|
+| PXC      | `pxc_flip_replicas`, `pxc_flip_max_connections`, `pxc_change_password`, `pxc_change_grace_period`, `create_multiple_cr`, `delete_multiple_cr` |
+| PSMDB    | `psmdb_flip_replicas`, `psmdb_change_password`, `create_multiple_cr`, `delete_multiple_cr` |
+| PG       | `pg_flip_replicas`, `pg_change_password`, `create_multiple_cr`, `delete_multiple_cr` |
+
+You can prune any of these per-operator by editing the `UPDATE_OPERATIONS`
+list inside `API_SPECS` in `constants.py`.
 
 ## How to run
 
-1. Install crd.yaml and operator.yaml, configure MAX_CONCURRENT_RECONCILES env in the operator if needed
-2. Configure the values in constant.py 
-3. Replace appropriate values like PMM address,storage details, secrets in resources/masked-* files before moving them so that it matches the entries in constants.py
-4. Ensure kubernetes cluster can be reached by having appropriate kubeconfig or pass the details of kubeconfig via args
+1. Install the relevant CRDs and operator(s) you want to test. Optionally
+   tune `MAX_CONCURRENT_RECONCILES` on the operator(s).
+2. Configure `constants.py`:
+   - Set `ITEMS_TO_PARSE` to any non-empty subset of `["PXC", "PSMDB", "PG"]`.
+   - Set `MAX_CR`, `TEST_DURATION`, `STARTUP_TIME`, etc.
+   - Set `RUN_PARALLEL = True` if you want the configured operators to be
+     exercised at the same time (one thread per operator). Default is sequential.
+3. Update the YAML files in `resources/` so they match your environment
+   (image versions, storage, S3 / azure backup secrets, PMM, …):
+   - PXC:   `pxc-create.yaml`, `pxc-backup.yaml`, `pxc-restore.yaml`, `secrets.yaml`
+   - PSMDB: `psmdb-create.yaml`, `psmdb-backup.yaml`, `psmdb-restore.yaml`, `psmdb-secrets.yaml`
+   - PG:    `pg-create.yaml`, `pg-backup.yaml`, `pg-restore.yaml`
+     (No `pg-secrets.yaml` is created or required. The PG operator
+     auto-creates a user secret named `<clusterName>-pguser-<userName>`;
+     `pg_change_password` rotates the `password` key in that secret and
+     clears `verifier` so the operator regenerates it. pgbackrest /
+     backup-repo secrets are also operator-managed.)
+4. Make sure the Kubernetes cluster is reachable, either via the default
+   kubeconfig or by passing `--kubeconfig <path>` to `main.py`.
+5. Run:
+
+   ```bash
+   python main.py
+   # or
+   python main.py --kubeconfig /path/to/kubeconfig
+   ```
+
+### Examples of `ITEMS_TO_PARSE`
+
+```python
+ITEMS_TO_PARSE = ["PXC"]                    # Only PXC
+ITEMS_TO_PARSE = ["PSMDB"]                  # Only PSMDB
+ITEMS_TO_PARSE = ["PG"]                     # Only PG
+ITEMS_TO_PARSE = ["PXC", "PSMDB"]           # Two operators (sequentially or parallel)
+ITEMS_TO_PARSE = ["PXC", "PSMDB", "PG"]     # All three
+```
 
 ## How to analyze results
 
-Metrics are captured by proper configuration and following metrics can help in identifying issues. Anamolies can be extremely valuable in this scenario.
+Useful operator metrics to capture:
 
-
-1. Reconcile errors and requeuing 
+1. Reconcile errors and requeue count
 2. Reconcile time
-3. Work queue Depth
-4. Database clusters in Initializing and Error state
+3. Workqueue depth
+4. Number of clusters in `Initializing` / `Error` state
+
+Anomalies in any of these are usually the most interesting signal.
 
 ## Things to add for testing
 
-1. Add dataset, as of today there is no data present on the Databases. Explore the easiest option to test on dataset like 100GB,200GB,500GB,1TB without taking too much time to get the DB up and running.
+1. Add an actual dataset (today the databases are empty). Explore the easiest
+   way to seed 100GB / 200GB / 500GB / 1TB without making cluster start-up
+   prohibitively slow.

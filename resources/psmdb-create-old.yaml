@@ -1,0 +1,50 @@
+# Minimal Percona Server for MongoDB CR for capacity testing.
+# Tweak image versions, storage, resources, etc. for your environment.
+apiVersion: psmdb.percona.com/v1
+kind: PerconaServerMongoDB
+metadata:
+  name: cluster1
+  finalizers:
+    - percona.com/delete-psmdb-pods-in-order
+    - percona.com/delete-psmdb-pvc
+spec:
+  crVersion: 1.18.0
+  image: percona/percona-server-mongodb:7.0.14-9
+  imagePullPolicy: Always
+  updateStrategy: SmartUpdate
+  upgradeOptions:
+    versionServiceEndpoint: https://check.percona.com
+    apply: disabled
+    schedule: "0 2 * * *"
+  secrets:
+    users: cluster1-secrets
+  replsets:
+    - name: rs0
+      size: 3
+      affinity:
+        antiAffinityTopologyKey: "kubernetes.io/hostname"
+      resources:
+        requests:
+          cpu: "100m"
+          memory: "256Mi"
+        limits:
+          cpu: "500m"
+          memory: "512Mi"
+      volumeSpec:
+        persistentVolumeClaim:
+          resources:
+            requests:
+              storage: 3Gi
+  sharding:
+    enabled: false
+  backup:
+    enabled: true
+    image: percona/percona-backup-mongodb:2.7.0
+    storages:
+      s3-default:
+        type: s3
+        s3:
+          # Replace with valid bucket / region / credentials secret
+          bucket: capacity-testing-chetan
+          region: us-east-1
+          credentialsSecret: psmdb-backup-s3
