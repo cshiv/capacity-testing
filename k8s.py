@@ -75,9 +75,18 @@ class Deployer:
         self.deleted_count = 0
         self.failed_count = 0
         self.deployment_id =0
+        # Counters are bumped from parallel create/delete threads
+        self._stats_lock = threading.Lock()
+        # (secret_name, namespace) pairs this run created, deleted in cleanup
+        self._created_secrets = set()
         # Per-cluster locks: allows concurrent operations on different clusters, serializes operations on the same cluster
         self._cluster_locks = {}  # Dictionary to store per-cluster locks: {(name, namespace): Lock}
         self._cluster_locks_lock = threading.Lock()  # Lock to protect the _cluster_locks dictionary itself from concurrent modifications
+
+    def _bump(self, counter):
+        """Thread-safe increment of a stats counter (created/failed/deleted)."""
+        with self._stats_lock:
+            setattr(self, counter, getattr(self, counter) + 1)
 
     def read_yaml_file(self,file):
 
@@ -92,7 +101,7 @@ class Deployer:
                 raise ValueError(f"Invalid or empty YAML file: {yaml_file}")
 
             return resource  
-        except (FileNotFoundError, yaml.YAMLError,) as e:            
+        except (FileNotFoundError, ValueError, yaml.YAMLError) as e:            
             print(f"ERROR: Failed to parse '{yaml_file}': {e}", flush=True)
             return None
 
@@ -108,89 +117,103 @@ class Deployer:
             return False
         return constants.API_SPECS[self.cr_type].get("POPULATE_SECRET", True)
 
-    def create_secrets(self):
-        """Create secrets for all clusters that will be created.
-        Creates secrets with names <cluster-name>-secrets for each cluster.
-        Creates secrets in all namespaces since CRs are randomly assigned to namespaces.
+    def _create_cluster_secret(self, cluster_name, namespace):
+        """Create the users secret '<cluster_name>-secrets' for one cluster.
+
+        Called for every cluster just before its CR is created, so clusters
+        added later by create_multiple_cr get a secret too. The secret body
+        comes from API_SPECS[cr_type]['SECRETS_FILE']. If a secret with that
+        name is left over from an earlier run (possibly with rotated
+        passwords), it is replaced with the template so every new cluster
+        starts from known credentials.
 
         Returns:
-            int: Number of secrets actually created
+            bool: True if the secret now exists (or none is needed), False on error.
         """
         if not self._should_populate_secret():
-            print(
-                f"ℹ️  Skipping secret creation for '{self.cr_type}' (POPULATE_SECRET disabled for this type)",
-                flush=True,
-            )
-            return 0
+            return True
 
         secrets_file = constants.API_SPECS[self.cr_type].get("SECRETS_FILE")
         if not secrets_file:
-            print(
-                f"ℹ️  No SECRETS_FILE configured for '{self.cr_type}', skipping secret creation",
-                flush=True,
-            )
-            return 0
+            return True
 
-        print(f"🔐 Creating secrets for {constants.MAX_CR} '{self.cr_type}' clusters...", flush=True)
-
-        # Read the secrets YAML file as template
         secret_resource = self.read_yaml_file(secrets_file)
         if secret_resource is None:
             print(f"ERROR: Failed to read secrets YAML file: {secrets_file}", flush=True)
-            return 0
-        
-        # Create CoreV1Api instance for secret operations
+            return False
+
+        secret_name = f"{cluster_name}-secrets"
+        secret = V1Secret(
+            api_version=secret_resource.get('apiVersion', 'v1'),
+            kind=secret_resource.get('kind', 'Secret'),
+            metadata=client.V1ObjectMeta(name=secret_name, namespace=namespace),
+            type=secret_resource.get('type', 'Opaque'),
+            string_data=secret_resource.get('stringData', {}),
+        )
         core_v1_api = client.CoreV1Api()
-        
-        created_count = 0
-        
-        # Iterate MAX_CR times to create secrets for each cluster
-        for i in range(1, constants.MAX_CR + 1):
-            cluster_name = self.cr_type.lower() + '-' + str(i)
-            secret_name = f"{cluster_name}-secrets"
-            
-            # Update the secret name in the resource template
-            secret_resource['metadata']['name'] = secret_name
-            
-            # Create secret in all namespaces since CRs are randomly assigned
-            for namespace in constants.K8S_NAMESPACE:
-                try:
-                    # Create the secret
-                    metadata = client.V1ObjectMeta(
-                        name=secret_name,
-                        namespace=namespace
-                    )
-                    
-                    # Extract stringData from the YAML
-                    string_data = secret_resource.get('stringData', {})
-                    
-                    secret = V1Secret(
-                        api_version=secret_resource.get('apiVersion', 'v1'),
-                        kind=secret_resource.get('kind', 'Secret'),
-                        metadata=metadata,
-                        type=secret_resource.get('type', 'Opaque'),
-                        string_data=string_data
-                    )
-                    
-                    core_v1_api.create_namespaced_secret(
-                        namespace=namespace,
-                        body=secret
-                    )
-                    print(f"✅ Created secret '{secret_name}' in namespace '{namespace}'", flush=True)
-                    created_count += 1
-                    
-                except ApiException as e:
-                    if e.status == 409:
-                        # Secret already exists, which is fine
-                        print(f"⚠️  Secret '{secret_name}' already exists in namespace '{namespace}'", flush=True)
-                        created_count += 1
-                    else:
-                        print(f"ERROR: Failed to create secret '{secret_name}' in namespace '{namespace}': {e.reason}", flush=True)
-                except Exception as e:
-                    print(f"ERROR: Unexpected error creating secret '{secret_name}' in namespace '{namespace}': {e}", flush=True)
-        
-        print(f"✅ Created {created_count} secret(s) total.", flush=True)
-        return created_count
+        try:
+            try:
+                core_v1_api.create_namespaced_secret(namespace=namespace, body=secret)
+                print(f"🔐 Created secret '{secret_name}' in namespace '{namespace}'", flush=True)
+            except ApiException as e:
+                if e.status != 409:
+                    raise
+                core_v1_api.replace_namespaced_secret(name=secret_name, namespace=namespace, body=secret)
+                print(f"🔐 Replaced leftover secret '{secret_name}' in namespace '{namespace}'", flush=True)
+        except ApiException as e:
+            print(f"ERROR: Failed to create secret '{secret_name}' in namespace '{namespace}': {e.reason}", flush=True)
+            return False
+
+        with self._stats_lock:
+            self._created_secrets.add((secret_name, namespace))
+        return True
+
+    def delete_created_secrets(self):
+        """Delete every users secret this run created (called during cleanup)."""
+        with self._stats_lock:
+            secrets = list(self._created_secrets)
+        if not secrets:
+            return 0
+
+        core_v1_api = client.CoreV1Api()
+        deleted = 0
+        for secret_name, namespace in secrets:
+            try:
+                core_v1_api.delete_namespaced_secret(name=secret_name, namespace=namespace)
+                deleted += 1
+                print(f"✅ Deleted secret '{secret_name}' in namespace '{namespace}'", flush=True)
+            except ApiException as e:
+                if e.status == 404:
+                    # Some operator finalizers delete the secret along with the cluster
+                    deleted += 1
+                else:
+                    print(f"❌ Failed to delete secret '{secret_name}' in namespace '{namespace}': {e.reason}", flush=True)
+                    continue
+            with self._stats_lock:
+                self._created_secrets.discard((secret_name, namespace))
+        print(f"✅ Deleted {deleted} secret(s) total for '{self.cr_type}'", flush=True)
+        return deleted
+
+    def _set_per_cluster_secret_names(self, resource, name):
+        """Point the CR at secrets named after this cluster.
+
+        The create YAMLs may hard-code a secret name (e.g. PSMDB's
+        spec.secrets.users: cluster1-secrets), which would make every cluster
+        share one secret, so a password rotation would hit all clusters at once.
+        Overriding it to '<name>-secrets' matches what _create_cluster_secret() makes.
+        PG is left alone: its operator manages per-cluster user secrets itself.
+        """
+        spec = resource.setdefault('spec', {})
+        if self.cr_type == "PXC":
+            spec['secretsName'] = f"{name}-secrets"
+        elif self.cr_type == "PSMDB":
+            secrets = spec.get('secrets')
+            if not isinstance(secrets, dict):
+                secrets = {}
+                spec['secrets'] = secrets
+            secrets['users'] = f"{name}-secrets"
+            if 'encryptionKey' in secrets:
+                secrets['encryptionKey'] = f"{name}-mongodb-encryption-key"
 
     def create_single_cr(self):
         """Create a single CR resource from a YAML file."""
@@ -199,17 +222,25 @@ class Deployer:
             yaml_file = constants.API_SPECS[self.cr_type]["CR_YAML_FILE"]
             resource = self.read_yaml_file(yaml_file)
             if resource is None:
-                self.failed_count += 1
+                self._bump("failed_count")
                 print(f"ERROR: Failed to read YAML file: {yaml_file}", flush=True)
                 return None
             
-            # Note: deployment_id increment may have race conditions in concurrent scenarios, but this is acceptable
-            # as it only affects the deployment count which is not relevant.
-            self.deployment_id += 1
-            current_id = self.deployment_id
+            # create_single_cr runs in parallel threads; the increment must be
+            # atomic or two threads can pick the same ID (-> duplicate name, 409).
+            with self._cr_objects_lock:
+                self.deployment_id += 1
+                current_id = self.deployment_id
             name = self.cr_type.lower() + '-' + str(current_id)
             resource['metadata']['name'] = name
+            self._set_per_cluster_secret_names(resource, name)
             namespace = constants.K8S_NAMESPACE[random.randint(0, len(constants.K8S_NAMESPACE) - 1)]
+
+            # The users secret must exist before the CR, or the operator
+            # generates its own with random passwords.
+            if not self._create_cluster_secret(name, namespace):
+                self._bump("failed_count")
+                return None
 
             self.api_instance.create_namespaced_custom_object(
                 namespace=namespace,
@@ -222,17 +253,22 @@ class Deployer:
             cr_obj = CustomResource(name, namespace, self.api_instance, self.cr_type)
             with self._cr_objects_lock:
                 self.cr_objects.append(cr_obj)
-            self.created_count += 1
+            self._bump("created_count")
             print(f"Created '{self.cr_type}' :'{name}' in namespace '{namespace}'", flush=True)
             return cr_obj  # return the created object
 
         except (ApiException, Exception) as e:
-            self.failed_count += 1
+            self._bump("failed_count")
             print(f"ERROR: Failed to create Custom Resource: {e}", flush=True)
             return None
     
     def delete_single_cr(self,name,namespace):
-        """ Delete a single Cluster and remove it from cr_objects"""
+        """Delete a single cluster and remove it from cr_objects.
+
+        Returns:
+            bool: True only if the delete request was accepted by the API.
+                  False if it failed or the cluster was already gone (404).
+        """
         try:
             self.api_instance.delete_namespaced_custom_object(
                 name=name,
@@ -245,48 +281,27 @@ class Deployer:
             print(f"Deleted '{self.cr_type}' Cluster:'{name}' in namespace '{namespace}'", flush=True)
             # Remove from cr_objects after successful deletion
             self._remove_from_cr_objects(name, namespace)
+            self._bump("deleted_count")
+            return True
         except ApiException as e:
             if e.status == 404:
                 print(f"ERROR: Custom Resource {self.cr_type} : {name} not found in {namespace}.", flush=True)
                 # Still try to remove from cr_objects if it exists (cluster was already deleted)
                 self._remove_from_cr_objects(name, namespace)
             else:
-                print(f"ERROR: Failed to delete {self.cr_type} : {name} in {namespace}: {e.reason}", flush=True)            
-
-    def _get_backup_status(self, backup_name, namespace):
-        """Get the status/state of a backup resource."""
-        try:
-            backup_plural = constants.API_SPECS[self.cr_type]["CR_BACKUP_PLURAL_NAME"]
-            backup_obj = self.api_instance.get_namespaced_custom_object(
-                name=backup_name,
-                namespace=namespace,
-                group=constants.API_SPECS[self.cr_type]["CR_API_GROUP"],
-                version=constants.API_SPECS[self.cr_type]["CR_API_VERSION"],
-                plural=backup_plural,
-            )
-            # Extract "state" from "status" if it exists, handling all edge cases
-            status_obj = backup_obj.get("status")
-            if not isinstance(status_obj, dict):
-                return "Unknown"
-            
-            if "state" not in status_obj:
-                return "Unknown"
-            
-            state = status_obj.get("state")
-            if state is None or state == "":
-                return "Unknown"
-            
-            return state
-        except ApiException as e:
-            if e.status == 404:
-                return "NotFound"
-            raise e
+                print(f"ERROR: Failed to delete {self.cr_type} : {name} in {namespace}: {e.reason}", flush=True)
+            return False
 
     def _find_succeeded_backup(self, cr_name, namespace):
-        """Find a backup with 'Succeeded' state for the given cluster."""
+        """Find a completed backup for the given cluster.
+
+        The "completed" state differs per operator (PXC/PG: 'Succeeded',
+        PSMDB: 'ready') and comes from API_SPECS[cr_type]['BACKUP_SUCCESS_STATE'].
+        """
         try:
             backup_plural = constants.API_SPECS[self.cr_type]["CR_BACKUP_PLURAL_NAME"]
             backup_cluster_field = constants.API_SPECS[self.cr_type]["CR_BACKUP_CLUSTER_FIELD"]
+            success_state = constants.API_SPECS[self.cr_type].get("BACKUP_SUCCESS_STATE", "Succeeded")
             backups = self.api_instance.list_namespaced_custom_object(
                 namespace=namespace,
                 group=constants.API_SPECS[self.cr_type]["CR_API_GROUP"],
@@ -294,17 +309,20 @@ class Deployer:
                 plural=backup_plural,
             )
 
-            items = backups.get("items", [])
-            for backup in items:
+            # The list response already carries each backup's status, so no
+            # per-backup GET is needed. Pick a random completed backup so
+            # restores don't always reuse the same (oldest) one.
+            candidates = []
+            for backup in backups.get("items", []):
                 # Check if backup belongs to this cluster (operator-specific field)
-                spec = backup.get("spec", {})
-                if spec.get(backup_cluster_field) == cr_name:
-                    backup_name = backup.get("metadata", {}).get("name")
-                    if backup_name:
-                        status = self._get_backup_status(backup_name, namespace)
-                        if status == "Succeeded":
-                            return backup_name
-            return None
+                if (backup.get("spec") or {}).get(backup_cluster_field) != cr_name:
+                    continue
+                status = backup.get("status")
+                state = status.get("state") if isinstance(status, dict) else None
+                backup_name = (backup.get("metadata") or {}).get("name")
+                if backup_name and state == success_state:
+                    candidates.append(backup_name)
+            return random.choice(candidates) if candidates else None
         except ApiException as e:
             print(f"ERROR: Failed to list backups: {e.reason}", flush=True)
             return None
@@ -393,7 +411,11 @@ class Deployer:
             restore_cluster_field = constants.API_SPECS[self.cr_type]["CR_RESTORE_CLUSTER_FIELD"]
             restore_resource['metadata']['name'] = restore_name
             restore_resource.setdefault('spec', {})[restore_cluster_field] = cr_name
-            restore_resource['spec']['backupName'] = backup_name
+            # PG's restore CR has no backup-name field (it restores from the
+            # repo in spec.repoName), so only set it where the CRD supports it.
+            backup_name_field = constants.API_SPECS[self.cr_type].get("RESTORE_BACKUP_NAME_FIELD")
+            if backup_name_field:
+                restore_resource['spec'][backup_name_field] = backup_name
 
             try:
                 restore_plural = constants.API_SPECS[self.cr_type]["CR_RESTORE_PLURAL_NAME"]
@@ -531,24 +553,12 @@ class Deployer:
         """Create all custom resources (typically invoked at the start).
         Creates MAX_CR clusters to reach the target cluster count.
         Uses parallel threads for fast creation.
-        If POPULATE_SECRET is True, creates secrets first and waits for completion.
+        If POPULATE_SECRET is True, each cluster's users secret is created right
+        before its CR (see create_single_cr).
 
         Returns:
             int: Number of CRs actually created
         """
-        # Create secrets first if POPULATE_SECRET is enabled for this cr_type
-        if self._should_populate_secret():
-            print(f"🔐 Creating secrets before creating '{self.cr_type}' CRs...", flush=True)
-            self.create_secrets()
-            print("✅ Secret creation completed, waiting 30 seconds before proceeding with CR creation...", flush=True)
-            time.sleep(30)
-            print("✅ Wait completed, proceeding with CR creation...", flush=True)
-        else:
-            print(
-                f"ℹ️  Skipping secret creation step for '{self.cr_type}' (operator manages its own user secrets).",
-                flush=True,
-            )
-
         if constants.MAX_CR <= 0:
             print(f"⚠️  MAX_CR is {constants.MAX_CR}, nothing to create.", flush=True)
             return 0
@@ -583,8 +593,9 @@ class Deployer:
                 executor.submit(self.delete_single_cr, item.name, item.namespace)
                 for item in snapshot
             ]
-            for future in as_completed(futures):
-                _ = future.result()
+            deleted = sum(1 for future in as_completed(futures) if future.result())
+
+        print(f"✅ Deleted {deleted} of {count} '{self.cr_type}' cluster(s).", flush=True)
 
     def _remove_from_cr_objects(self, name, namespace):
         """Thread-safe removal of a cluster from cr_objects by name and namespace."""
@@ -669,33 +680,28 @@ class Deployer:
             if cluster_id in deleted_crs:
                 continue
             
-            # In SAFE_MODE, only process ready clusters
-            if constants.SAFE_MODE:
-                status = cluster_obj.status()
-                if status != "ready":
-                    continue  # Skip non-ready clusters
-            
             # Acquire per-cluster lock ONLY when we're about to delete this specific cluster
             cluster_lock = self._get_cluster_lock(cluster_id)
             with cluster_lock:
                 # Double-check the cluster hasn't been deleted by another thread
                 if cluster_id in deleted_crs:
                     continue
-                
-                # Verify cluster is still in the expected state (if SAFE_MODE is on) after acquiring lock
-                if constants.SAFE_MODE:
-                    status = cluster_obj.status()
-                    if status != "ready":
-                        continue  # Skip if no longer ready
-                
+
+                # One status check per cluster, done under the lock so it can't
+                # go stale before the delete. In SAFE_MODE only ready clusters
+                # are deleted.
+                status = cluster_obj.status()
+                if constants.SAFE_MODE and status != "ready":
+                    continue
+
                 # Delete the cluster
                 try:
-                    status = cluster_obj.status()
-                    self.delete_single_cr(cluster_obj.name, cluster_obj.namespace)
-                    # Note: delete_single_cr now handles removal from cr_objects
+                    # delete_single_cr handles removal from cr_objects and the
+                    # deleted_count stat; count only deletes the API accepted.
+                    if not self.delete_single_cr(cluster_obj.name, cluster_obj.namespace):
+                        continue
                     deleted_crs.add(cluster_id)
                     deleted_count += 1
-                    self.deleted_count += 1
                     print(f"✅ Deleted cluster '{cluster_obj.name}' (status: {status})", flush=True)
                 except Exception as e:
                     print(f"❌ Error deleting cluster '{cluster_obj.name}': {e}", flush=True)
@@ -840,17 +846,18 @@ class Deployer:
                     print(f"WARNING: Cluster '{cr_obj.name}' has replicas={current_size}, expected 3 or 5. Skipping.", flush=True)
                     return False
                 
-                # Update the size directly (path already validated above)
-                current_obj["spec"]["pxc"]["size"] = new_size
-                
-                # Patch the cluster with updated spec
+                # Patch only the changed field (JSON merge patch). Sending the
+                # whole object would include metadata.resourceVersion, and since
+                # the operator keeps updating status, the patch would often be
+                # rejected with 409 Conflict. The same applies to every update
+                # operation below.
                 self.api_instance.patch_namespaced_custom_object(
                     name=cr_obj.name,
                     namespace=cr_obj.namespace,
                     group=constants.API_SPECS[self.cr_type]["CR_API_GROUP"],
                     version=constants.API_SPECS[self.cr_type]["CR_API_VERSION"],
                     plural=constants.API_SPECS[self.cr_type]["CR_PLURAL_NAME"],
-                    body=current_obj,
+                    body={"spec": {"pxc": {"size": new_size}}},
                 )
                 
                 print(f"✅ Updated cluster '{cr_obj.name}' replicas from {current_size} to {new_size}", flush=True)
@@ -979,7 +986,7 @@ class Deployer:
                     group=constants.API_SPECS[self.cr_type]["CR_API_GROUP"],
                     version=constants.API_SPECS[self.cr_type]["CR_API_VERSION"],
                     plural=constants.API_SPECS[self.cr_type]["CR_PLURAL_NAME"],
-                    body=current_obj,
+                    body={"spec": {"pxc": {"configuration": current_obj["spec"]["pxc"]["configuration"]}}},
                 )
                 
                 print(f"✅ Updated cluster '{cr_obj.name}' max_connections to {new_max_connections}", flush=True)
@@ -1137,7 +1144,7 @@ class Deployer:
                     group=constants.API_SPECS[self.cr_type]["CR_API_GROUP"],
                     version=constants.API_SPECS[self.cr_type]["CR_API_VERSION"],
                     plural=constants.API_SPECS[self.cr_type]["CR_PLURAL_NAME"],
-                    body=current_obj,
+                    body={"spec": {"pxc": {"gracePeriod": new_grace_period}}},
                 )
                 
                 change_direction = f"+{change_amount}" if change_amount > 0 else str(change_amount)
@@ -1218,7 +1225,7 @@ class Deployer:
                     group=constants.API_SPECS[self.cr_type]["CR_API_GROUP"],
                     version=constants.API_SPECS[self.cr_type]["CR_API_VERSION"],
                     plural=constants.API_SPECS[self.cr_type]["CR_PLURAL_NAME"],
-                    body=current_obj,
+                    body={"spec": {"replsets": replsets}},
                 )
 
                 print(f"✅ Flipped replicas for PSMDB cluster '{cr_obj.name}'", flush=True)
@@ -1354,7 +1361,7 @@ class Deployer:
                     group=constants.API_SPECS[self.cr_type]["CR_API_GROUP"],
                     version=constants.API_SPECS[self.cr_type]["CR_API_VERSION"],
                     plural=constants.API_SPECS[self.cr_type]["CR_PLURAL_NAME"],
-                    body=current_obj,
+                    body={"spec": {"instances": instances}},
                 )
 
                 print(f"✅ Flipped replicas for PG cluster '{cr_obj.name}'", flush=True)
@@ -1538,9 +1545,15 @@ class Deployer:
 
 def load_kube_config(kubeconfig_path: str = None):
     """
-    Load Kubernetes configuration from the given kubeconfig file.
-    Falls back to default kubeconfig path (~/.kube/config) or in-cluster config.
-    
+    Load Kubernetes configuration and return an ApiClient.
+
+    Lookup order:
+      1. ``kubeconfig_path`` (the --kubeconfig CLI flag)
+      2. ``constants.KUBECONFIG_PATH``
+      3. the ``KUBECONFIG`` environment variable (may list several files)
+      4. ``~/.kube/config``
+      5. in-cluster configuration (when running inside a pod)
+
     Args:
         kubeconfig_path (str): Optional path to kubeconfig file.
 
@@ -1548,21 +1561,23 @@ def load_kube_config(kubeconfig_path: str = None):
         kubernetes.client.ApiClient: Configured API client.
     """
     try:
-        if kubeconfig_path:
-            if not os.path.exists(kubeconfig_path):
-                raise FileNotFoundError(f"Kubeconfig not found at {kubeconfig_path}")
-            config.load_kube_config(config_file=kubeconfig_path)
-            print(f"✅ Loaded kubeconfig from: {kubeconfig_path}", flush=True)
+        explicit_path = kubeconfig_path or constants.KUBECONFIG_PATH
+        if explicit_path:
+            explicit_path = os.path.expanduser(explicit_path)
+            if not os.path.exists(explicit_path):
+                raise FileNotFoundError(f"Kubeconfig not found at {explicit_path}")
+            config.load_kube_config(config_file=explicit_path)
+            print(f"✅ Loaded kubeconfig from: {explicit_path}", flush=True)
+        elif os.environ.get("KUBECONFIG") or os.path.exists(os.path.expanduser("~/.kube/config")):
+            # With no config_file the client reads $KUBECONFIG (merging
+            # multiple files if listed) and falls back to ~/.kube/config.
+            config.load_kube_config()
+            source = os.environ.get("KUBECONFIG") or "~/.kube/config"
+            print(f"✅ Loaded kubeconfig from: {source}", flush=True)
         else:
-            # Try default location (~/.kube/config)
-            default_path = os.path.expanduser("~/.kube/config")
-            if os.path.exists(default_path):
-                config.load_kube_config(config_file=default_path)
-                print(f"✅ Loaded kubeconfig from: {default_path}", flush=True)
-            else:
-                # Fall back to in-cluster configuration (if running inside a pod)
-                config.load_incluster_config()
-                print("✅ Loaded in-cluster Kubernetes config", flush=True)
+            # Fall back to in-cluster configuration (if running inside a pod)
+            config.load_incluster_config()
+            print("✅ Loaded in-cluster Kubernetes config", flush=True)
 
         # Return an ApiClient for direct use
         return client.ApiClient()
@@ -1570,5 +1585,3 @@ def load_kube_config(kubeconfig_path: str = None):
     except Exception as e:
         print(f"❌ Failed to load kubeconfig: {e}", flush=True)
         raise
-
-

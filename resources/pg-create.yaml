@@ -4,8 +4,8 @@ metadata:
   name: cluster1
 #  annotations:
 #    test-annotation: value
-#  finalizers:
-#  - percona.com/delete-pvc
+  finalizers:
+  - percona.com/delete-pvc
 #  - percona.com/delete-ssl
 #  - percona.com/delete-backups
 spec:

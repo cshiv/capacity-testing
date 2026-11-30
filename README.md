@@ -22,8 +22,10 @@ How it works for each selected operator:
    - `create_multiple_cr` / `delete_multiple_cr` – bulk shape changes that
      keep the cluster count between `MAX_CR * (1 - DEVIATION_PERCENTAGE/100)`
      and `MAX_CR`.
-4. After `TEST_DURATION`, all restores, backups and clusters created by the run
-   are cleaned up.
+4. After `TEST_DURATION` (or if the run fails or is interrupted), restores,
+   backups, clusters and the users secrets created by the run are cleaned up.
+   Note: restores and backups are deleted for *every* item in the configured
+   namespaces, not only the ones this run created.
 
 The whole point is to trigger lots of reconcile cycles in the operator and
 observe behaviour under load.
