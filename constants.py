@@ -3,8 +3,8 @@
 K8S_NAMESPACE = ["default"]  # Namespaces where tests are done
 KUBECONFIG_PATH = None
 
-ITEMS_TO_PARSE = ["PSMDB"]
-MAX_CR = 3
+ITEMS_TO_PARSE = ["PG"]
+MAX_CR = 10
 
 # If True and ITEMS_TO_PARSE has more than one entry, all configured operator
 # tests are executed in parallel (one thread per item). If False, tests run

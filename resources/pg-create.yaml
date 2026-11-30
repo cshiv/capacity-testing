@@ -626,7 +626,7 @@ spec:
             - ReadWriteOnce
             resources:
               requests:
-                storage: 20Gi
+                storage: 2Gi
 #      - name: repo3
 #        gcs:
 #          bucket: "<YOUR_GCS_BUCKET_NAME>"
