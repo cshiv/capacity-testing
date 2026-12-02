@@ -2,6 +2,7 @@
 
 import os
 import random
+import re
 import string
 import threading
 import time
@@ -164,12 +165,31 @@ class Deployer:
             print(f"ERROR: Failed to create secret '{secret_name}' in namespace '{namespace}': {e.reason}", flush=True)
             return False
 
-        with self._stats_lock:
-            self._created_secrets.add((secret_name, namespace))
+        self._track_secret(secret_name, namespace)
         return True
 
+    def _track_secret(self, secret_name, namespace):
+        """Remember a secret so delete_created_secrets() removes it in cleanup."""
+        with self._stats_lock:
+            self._created_secrets.add((secret_name, namespace))
+
+    def _cluster_secret_names(self, cluster_name):
+        """Names of the secrets that belong to one of this program's clusters.
+
+        - '<name>-secrets': the users secret this program creates (PXC / PSMDB,
+          only when POPULATE_SECRET applies).
+        - '<name>-mongodb-encryption-key' (PSMDB): created by the operator, not
+          owned by the CR, so it outlives the cluster unless deleted here.
+        """
+        names = []
+        if self._should_populate_secret() and constants.API_SPECS[self.cr_type].get("SECRETS_FILE"):
+            names.append(f"{cluster_name}-secrets")
+        if self.cr_type == "PSMDB":
+            names.append(f"{cluster_name}-mongodb-encryption-key")
+        return names
+
     def delete_created_secrets(self):
-        """Delete every users secret this run created (called during cleanup)."""
+        """Delete every secret tracked for this run's clusters (called during cleanup)."""
         with self._stats_lock:
             secrets = list(self._created_secrets)
         if not secrets:
@@ -212,8 +232,8 @@ class Deployer:
                 secrets = {}
                 spec['secrets'] = secrets
             secrets['users'] = f"{name}-secrets"
-            if 'encryptionKey' in secrets:
-                secrets['encryptionKey'] = f"{name}-mongodb-encryption-key"
+            # The operator creates this secret; it is tracked and deleted in cleanup.
+            secrets['encryptionKey'] = f"{name}-mongodb-encryption-key"
 
     def create_single_cr(self):
         """Create a single CR resource from a YAML file."""
@@ -249,6 +269,11 @@ class Deployer:
                 plural=constants.API_SPECS[self.cr_type]["CR_PLURAL_NAME"],
                 body=resource,
             )
+            # The operator creates the PSMDB encryption key secret; track it
+            # now so cleanup removes it along with the users secret.
+            if self.cr_type == "PSMDB":
+                self._track_secret(f"{name}-mongodb-encryption-key", namespace)
+
             # Create object reference for tracking
             cr_obj = CustomResource(name, namespace, self.api_instance, self.cr_type)
             with self._cr_objects_lock:
@@ -1491,7 +1516,38 @@ class Deployer:
             "tracked_resources": len(self.cr_objects),
         }
 
-    def deployer_reload(self):
+    def _is_own_cluster_name(self, name):
+        """True if `name` looks like a cluster this program creates ('<cr_type>-<n>')."""
+        return re.fullmatch(rf"{re.escape(self.cr_type.lower())}-\d+", name) is not None
+
+    def adopt_existing_crs(self):
+        """Track clusters (and their users secrets) left behind by earlier runs.
+
+        Used by cleanup mode. Only CRs named '<cr_type>-<n>' (the names
+        create_single_cr generates) are adopted, so clusters created by hand
+        or by other tools in the same namespaces are never touched. The
+        cluster's secrets (see _cluster_secret_names) are adopted too, if they exist.
+
+        Returns:
+            list[CustomResource]: the adopted clusters.
+        """
+        self.deployer_reload(name_filter=self._is_own_cluster_name)
+        with self._cr_objects_lock:
+            adopted = list(self.cr_objects)
+
+        core_v1_api = client.CoreV1Api()
+        for cr_obj in adopted:
+            for secret_name in self._cluster_secret_names(cr_obj.name):
+                try:
+                    core_v1_api.read_namespaced_secret(name=secret_name, namespace=cr_obj.namespace)
+                except ApiException as e:
+                    if e.status != 404:
+                        print(f"[WARN] Could not check secret '{secret_name}' in '{cr_obj.namespace}': {e.reason}", flush=True)
+                    continue
+                self._track_secret(secret_name, cr_obj.namespace)
+        return adopted
+
+    def deployer_reload(self, name_filter=None):
 
         """
         Parse all namespaces in constant.K8s_NAMESPACES and add to the CustomResource objects.
@@ -1517,18 +1573,22 @@ class Deployer:
                 if not items:
                     print(f"[INFO] No {self.cr_type} objects found in namespace '{namespace}'", flush=True)
                     return
+                added = 0
                 for item in items:
                     name = item["metadata"]["name"]
+                    if name_filter is not None and not name_filter(name):
+                        continue
                     cr_obj = CustomResource(name, namespace, self.api_instance, self.cr_type)
 
                     with self._cr_objects_lock:
                         self.cr_objects.append(cr_obj)
-                print(f"[INFO] Added {len(items)} '{self.cr_type}' for '{namespace}'.", flush=True)
+                    added += 1
+                print(f"[INFO] Added {added} '{self.cr_type}' for '{namespace}'.", flush=True)
             except ApiException as e:
                 if e.status == 404:
                     print(f"[WARN] Namespace '{namespace}' not found or no access.", flush=True)
                 else:
-                    print(f"[ERROR] Failed to list PXC clusters in '{namespace}': {e.reason}", flush=True)
+                    print(f"[ERROR] Failed to list {self.cr_type} clusters in '{namespace}': {e.reason}", flush=True)
 
         threads = []
         for ns in constants.K8S_NAMESPACE:

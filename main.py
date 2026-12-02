@@ -29,6 +29,50 @@ def run_tests(api_instance, cr_type):
         _cleanup(deployer, cr_type)
 
 
+def run_cleanup(api_instance, cr_type, assume_yes=False):
+    """Cleanup-only mode: delete what earlier runs of this program left behind.
+
+    Clusters are matched by the names this program generates
+    ('<cr_type>-<n>', e.g. 'pg-3'), so other clusters in the namespaces are
+    left alone. Restores and backups are deleted for every item in the
+    configured namespaces, the same as the cleanup at the end of a run.
+    """
+    banner = f"=== Cleanup for: {cr_type} ==="
+    print("\n" + "=" * len(banner), flush=True)
+    print(banner, flush=True)
+    print("=" * len(banner) + "\n", flush=True)
+
+    deployer = k8s.Deployer(api_instance, cr_type)
+    adopted = deployer.adopt_existing_crs()
+
+    print(f"[{cr_type}] Namespaces: {constants.K8S_NAMESPACE}", flush=True)
+    if adopted:
+        names = ", ".join(f"{c.namespace}/{c.name}" for c in adopted)
+        print(f"[{cr_type}] Clusters to delete ({len(adopted)}): {names}", flush=True)
+    else:
+        print(f"[{cr_type}] No clusters created by this program were found.", flush=True)
+    if deployer._created_secrets:
+        names = ", ".join(f"{ns}/{n}" for n, ns in sorted(deployer._created_secrets))
+        print(f"[{cr_type}] Secrets to delete: {names}", flush=True)
+    print(f"[{cr_type}] All {cr_type} restores and backups in these namespaces will also be deleted.", flush=True)
+
+    if not assume_yes and not _confirm(f"[{cr_type}] Proceed with cleanup? [y/N] "):
+        print(f"[{cr_type}] Cleanup skipped.", flush=True)
+        return
+
+    _cleanup(deployer, cr_type)
+
+
+def _confirm(prompt):
+    """Ask a yes/no question on stdin; anything but y/yes (or no stdin) is no."""
+    try:
+        answer = input(prompt)
+    except EOFError:
+        print("\nNo input available; use --yes to skip the confirmation.", flush=True)
+        return False
+    return answer.strip().lower() in ("y", "yes")
+
+
 def _run_operations(deployer, cr_type):
     """Wait for startup, then run random operations for TEST_DURATION seconds."""
     # Wait for clusters to start up and get ready
@@ -227,16 +271,27 @@ def _validate_config():
 def main():
     parser = argparse.ArgumentParser(description='Capacity testing for Percona Kubernetes operators')
     parser.add_argument('--kubeconfig', type=str, help='Path to kubeconfig file (optional)')
+    parser.add_argument(
+        '--mode',
+        choices=['run', 'cleanup'],
+        default='run',
+        help="'run' (default): create clusters, run operations, then clean up. "
+             "'cleanup': only delete clusters, secrets, backups and restores left by earlier runs.",
+    )
+    parser.add_argument('--yes', '-y', action='store_true', help='Skip the confirmation prompt in cleanup mode')
     args = parser.parse_args()
 
     if not _validate_config():
         sys.exit(1)
 
-    print(
-        f"Starting the Capacity testing for the following items: {constants.ITEMS_TO_PARSE} "
-        f"(parallel={constants.RUN_PARALLEL})",
-        flush=True,
-    )
+    if args.mode == 'run':
+        print(
+            f"Starting the Capacity testing for the following items: {constants.ITEMS_TO_PARSE} "
+            f"(parallel={constants.RUN_PARALLEL})",
+            flush=True,
+        )
+    else:
+        print(f"Starting cleanup for the following items: {constants.ITEMS_TO_PARSE}", flush=True)
 
     # For testing - > 100GB, 500GB , 1TB
     try:
@@ -247,6 +302,15 @@ def main():
         sys.exit(1)
 
     items = list(constants.ITEMS_TO_PARSE)
+
+    if args.mode == 'cleanup':
+        # Sequential on purpose: each item may stop and ask for confirmation.
+        for cr_type in items:
+            try:
+                run_cleanup(api_instance, cr_type, assume_yes=args.yes)
+            except Exception as e:
+                print(f"ERROR: Cleanup for '{cr_type}' raised an exception: {e}", flush=True)
+        return
 
     if constants.RUN_PARALLEL and len(items) > 1:
         print(f"🚀 Running tests for {items} in parallel...", flush=True)

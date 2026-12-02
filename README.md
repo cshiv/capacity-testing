@@ -23,7 +23,8 @@ How it works for each selected operator:
      keep the cluster count between `MAX_CR * (1 - DEVIATION_PERCENTAGE/100)`
      and `MAX_CR`.
 4. After `TEST_DURATION` (or if the run fails or is interrupted), restores,
-   backups, clusters and the users secrets created by the run are cleaned up.
+   backups, clusters and the secrets of the run's clusters (users secrets,
+   and PSMDB encryption keys) are cleaned up.
    Note: restores and backups are deleted for *every* item in the configured
    namespaces, not only the ones this run created.
 
@@ -69,6 +70,26 @@ list inside `API_SPECS` in `constants.py`.
    # or
    python main.py --kubeconfig /path/to/kubeconfig
    ```
+
+### Cleanup only
+
+Use `--mode cleanup` to remove what an earlier run left behind (for example
+after a crash or a `kill -9`), without creating anything:
+
+```bash
+python main.py --mode cleanup        # lists what it will delete and asks y/N
+python main.py --mode cleanup --yes  # no prompt (for scripts / CI)
+```
+
+For each operator in `ITEMS_TO_PARSE` it looks in `K8S_NAMESPACE` and deletes:
+
+- clusters named the way this program names them (`pxc-<n>`, `psmdb-<n>`,
+  `pg-<n>`); other clusters in the namespace are left alone
+- the matching `<cluster>-secrets` users secrets (PXC / PSMDB) and
+  `<cluster>-mongodb-encryption-key` secrets (PSMDB)
+- **all** backups and restores of that operator in those namespaces
+
+`--mode run` is the default and behaves as before.
 
 ### Examples of `ITEMS_TO_PARSE`
 
